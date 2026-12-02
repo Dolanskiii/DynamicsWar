@@ -322,6 +322,26 @@ class AnalyseTests(unittest.TestCase):
         self.assertAlmostEqual(ranked[1]["plr_mean"], 12 - 6.0206, places=3)
         self.assertAlmostEqual(ranked[1]["delta"], -3.99, places=2)
 
+    def test_shown_value_weights_tracks_by_length(self):
+        # a 13-second intro with wide dynamics must not count like a whole song
+        # (measured: "Foreword" lifted "Meteora" from 6.4 to 7.1 dB)
+        def edition(one, gains):
+            return tp.describe(album(one, "X", [track("Intro", gains[0], 1.0, duration=13)]
+                                     + [track(n, g, 1.0, duration=200) for n, g in zip(["One", "Two", "Three"], gains[1:])]))
+        a, b = edition("a", [-2.0, -12.0, -12.0, -12.0]), edition("b", [-2.0, -11.0, -11.0, -11.0])
+        ranked, _, _ = tp.analyse([a, b])
+        self.assertEqual([v["id"] for v in ranked], ["b", "a"])
+        self.assertAlmostEqual(ranked[0]["plr_mean"], (16 * 13 + 7 * 600) / 613, places=6)      # 7.19, plain mean 9.25
+        self.assertAlmostEqual(ranked[1]["plr_mean"], (16 * 13 + 6 * 600) / 613, places=6)
+        # the ranking compares track by track and is not weighted: three of four tracks 1 dB apart
+        self.assertAlmostEqual(ranked[1]["delta"], -0.75, places=6)
+
+    def test_shown_value_is_the_plain_mean_without_lengths(self):
+        self.assertAlmostEqual(tp.by_length([6.0, 12.0], [100, 300]), 10.5)
+        self.assertAlmostEqual(tp.by_length([6.0, 12.0], [100, None]), 9.0)
+        self.assertAlmostEqual(tp.by_length([6.0, 12.0], [0, 300]), 9.0)
+        self.assertIsNone(tp.by_length([], []))
+
     def test_falls_back_to_loudness_without_peaks(self):
         names = ["One", "Two", "Three"]
         a = tp.describe(album("a", "X", [track(n, -6.0, None) for n in names]))

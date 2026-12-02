@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import __version__, config, core, discover, editions, history, library
+from . import __version__, config, core, discover, editions, history, library, playlists
 from .client import Client, Halted, Refused
 from .tidal import TidalClient, TrackStore
 
@@ -70,6 +70,15 @@ class State:
         self.stores = {"qobuz": library.Store(None if demo else lib),
                        "tidal": library.Store(None if demo else lib.with_name(f"{lib.stem}-tidal{lib.suffix}"))}
         self.favourites = None            # (time read, entries, shape of the raw answer)
+        # what every comparison found out per track, and the playlists read so far - next to the
+        # library results; the basis for checking playlists
+        self.compared = {name: playlists.Compared(None if demo else lib.with_name(
+            "compared.json" if name == "qobuz" else f"compared-{name}.json")) for name in self.clients}
+        self.compared_read = set()        # services whose earlier reports were read in
+        self.lists = playlists.Lists(None if demo else lib.with_name("playlists.json"))
+        self.playlists_read = None        # (time read, entries, shape of the raw answer)
+        self.playlist_shapes = {}         # playlist id -> shape of the raw track answer
+        self.playlist_failed = {}         # album id -> why its comparison failed in this session
         # what has been compared so far, for the timeline
         self.history = history.Store(None if demo else (history_path or config.config_dir() / "history.json"))
         self.history_read = False         # the reports of earlier comparisons are read in on first use
@@ -137,6 +146,7 @@ class State:
         connected = self.demo or client.connected()
         return {"version": __version__, "demo": self.demo, "connected": connected,
                 "service": {"name": client.NAME, "label": client.LABEL, "library": client.LIBRARY,
+                            "playlists": client.PLAYLISTS,
                             "loudness_rate": getattr(client, "playback_rate", None) if client.LAZY else None},
                 "throttled": self.throttled() if connected else 0,
                 "stale": self.stale()}
@@ -197,6 +207,7 @@ class State:
         if name != self.service:
             self.service = name
             self.favourites = None              # they belong to the other service
+            self.playlists_read = None
             self.cfg["service"] = name
             self.clients[name].save(self.cfg)
         return self.status()
@@ -238,9 +249,9 @@ class State:
             job["stop"] = True
         return {"ok": True}
 
-    def _compare(self, body, progress, started, workers=discover.WORKERS, stop=None):
+    def _compare(self, body, progress, started, workers=discover.WORKERS, stop=None, origin="search"):
         """One comparison: find the editions, rank them, write the report. Used by the single
-        comparison and by library runs."""
+        comparison and by library and playlist runs (origin says which)."""
         stages, seen, requests, endpoints = {}, [], self.requests, collections.Counter(self.endpoints)
         client = self.client
         mark, before = client.log.mark(), client.diagnostics()
@@ -257,7 +268,7 @@ class State:
             # edition (titles, lengths and ISRCs are enough for that), then read only the
             # album's own tracks on those editions.
             try:
-                client.measure(editions.needed(albums, body.get("title")), say, stop)
+                client.measure(editions.needed(albums, body.get("title"), body.get("artist")), say, stop)
             except Halted:
                 raise
             except Refused:
@@ -266,7 +277,7 @@ class State:
                 raise
         progress("analyse", 0, 0)
         stages["analyse"] = time.time()
-        result = editions.compare(albums, body.get("title"), client.LABEL)
+        result = editions.compare(albums, body.get("title"), client.LABEL, body.get("artist"))
         end = time.time()
         marks = sorted(stages.items(), key=lambda kv: kv[1]) + [("end", end)]
         traffic = client.log.since(mark)
@@ -296,6 +307,7 @@ class State:
                 notes["session_" + key], notes[key] = value, value - before[key]
         self._report(body, result, seen, albums, dict(self.endpoints - endpoints), traffic, notes)
         self.history.add(history.record(result, body, service=client.NAME))
+        self.compared[client.NAME].add(playlists.record(result, body, origin=origin, requests=result["requests"]))
         return result
 
     def _refused_report(self, body, client, mark):
@@ -321,12 +333,16 @@ class State:
         can be replayed from the file."""
         if not self.report_dir:
             return
+        # streamable / purchasable / parental_warning are not read by the comparison. They are
+        # written down to find out whether editions that cannot be played, and clean versions of
+        # explicit albums, turn up among the editions at all (null: the service did not say).
         keep = ("id", "title", "version", "artist", "image", "maximum_bit_depth", "maximum_sampling_rate",
                 "release_date_original", "release_date_stream", "label", "copyright", "release_type",
-                "tracks_count", "upc", "media_count")
-        tkeep = ("title", "version", "duration", "isrc", "audio_info", "media_number", "track_number")
+                "tracks_count", "upc", "media_count", "streamable", "purchasable", "parental_warning")
+        tkeep = ("id", "title", "version", "duration", "isrc", "audio_info", "media_number", "track_number",
+                 "streamable", "parental_warning")
         extra = ("url", "service", "loudest_gain", "format_mixed")     # only where a service sets them
-        textra = ("id", "tidal", "source")
+        textra = ("tidal", "source")
         slim = [dict({k: a.get(k) for k in keep}, **{k: a[k] for k in extra if a.get(k) and a.get("service")},
                      tracks={"total": (a.get("tracks") or {}).get("total"),
                              "items": [dict({k: t.get(k) for k in tkeep},
@@ -353,7 +369,8 @@ class State:
         job = self.jobs.get(job_id)
         if not job:
             return None
-        keys = ("id", "state", "stage", "done", "total", "result", "error", "kind", "current", "results", "message")
+        keys = ("id", "state", "stage", "done", "total", "result", "error", "kind", "current", "results", "message",
+                "playlist")
         return {k: job[k] for k in keys if k in job}
 
     # ----------------------------------------------------------- timeline
@@ -390,7 +407,7 @@ class State:
                 "lazy": client.LAZY, "budget": client.LIBRARY_CALLS,
                 "loudness_rate": getattr(client, "playback_rate", None) if client.LAZY else None,
                 "cooldown_minutes": library.COOLDOWN // 60,
-                "run": job["id"] if job and job["state"] == "running" else None}
+                "run": job["id"] if job and job["state"] == "running" and job["kind"] == "library" else None}
 
     def library_check(self, body):
         ids = list(collections.OrderedDict.fromkeys(str(i) for i in (body.get("ids") or [])))
@@ -408,7 +425,8 @@ class State:
             raise ValueError("Some of the selected albums are no longer in your library. Refresh the list.")
         with self.lock:
             if self.library_job and self.library_job["state"] == "running":
-                raise ValueError("A library check is already running.")
+                raise ValueError("A library check is already running." if self.library_job["kind"] == "library"
+                                 else "A playlist check is running. Start the library check when it has finished.")
             job_id = secrets.token_urlsafe(8)
             job = {"id": job_id, "kind": "library", "state": "running", "stage": "search", "done": 0,
                    "total": len(entries), "current": entries[0]["label"], "results": [], "result": None,
@@ -436,8 +454,12 @@ class State:
                 return {"artist": g["artist"], "artist_id": g["artist_id"], "title": g["title"], "ids": g["ids"]}
         return {"artist": e["artist"], "artist_id": e["artist_id"], "title": e["title"], "ids": [e["id"]]}
 
-    def _run_library(self, job, entries):
+    def _run_library(self, job, entries, origin="library"):
+        """A run: one comparison per album, one after the other, ending by itself when the service
+        throttles or turns a request down. origin "library" stores what the comparison means for
+        the favourite; a playlist run only needs the comparison itself, which _compare keeps."""
         client, store, label = self.client, self.store, self.client.LABEL
+        checks = "library checks" if origin == "library" else "checks"
         run_mark, rows = client.log.mark(), []
         client.strict, client.halted, client.rate = True, False, self.library_rate or None
         budget, read_before = client.LIBRARY_CALLS, getattr(client, "measured", 0)
@@ -457,13 +479,33 @@ class State:
                 job.update(current=e["label"], done=n, stage="search")
                 started, mark, read = time.time(), client.log.mark(), used()
                 record = None
+                if origin != "library":
+                    # One comparison covers every edition of an album. A playlist often holds
+                    # several of them: what an earlier album of this run already answered is not
+                    # asked again (checking again: unless that answer is older than the run).
+                    known = self.compared[client.NAME].find(e["id"])
+                    if known and (not job.get("again") or e["id"] in job["covered"]):
+                        job["results"].append({"id": e["id"], "check": {"kind": "compared", "requests": 0}})
+                        job["done"] = n + 1
+                        continue
                 try:
                     query = self._library_query(e)
                     result = self._compare(query, lambda stage, done, total: job.update(stage=stage), started,
-                                           workers=library.WORKERS, stop=stop)
-                    if not client.halted:
+                                           workers=library.WORKERS, stop=stop, origin=origin)
+                    if not client.halted and origin == "library":
                         record = library.adjust(e, library.outcome(result, e["id"], label))
                         record.update(query=query, seconds=result["seconds"], requests=result["requests"])
+                    elif not client.halted:
+                        # the comparison may have been started under the name of another edition:
+                        # this release belongs to it all the same
+                        kept = self.compared[client.NAME]
+                        if kept.find(e["id"]) is None:
+                            kept.add(playlists.record(result, dict(query, ids=list(query["ids"]) + [e["id"]]),
+                                                      origin=origin, requests=result["requests"]))
+                        record = {"kind": "compared", "requests": result["requests"]}
+                        self.playlist_failed.pop(e["id"], None)
+                        done = kept.find(e["id"]) or {}
+                        job["covered"].update(list(done.get("editions") or {}) + list(done.get("asked") or []))
                 except Halted as err:           # stopped by the user, or the album alone needs too many requests
                     if stop():
                         state, message = "cancelled", f"Stopped after {n} of {len(entries)} albums."
@@ -476,7 +518,7 @@ class State:
                     if client.blocked():        # a loudness request was turned down: the run ends here
                         state = "stopped"
                         message = (f"{label} turned a request down after {n} of {len(entries)} albums. The run was "
-                                   f"stopped and library checks are paused for {max(1, round(client.blocked() / 60))} "
+                                   f"stopped and {checks} are paused for {max(1, round(client.blocked() / 60))} "
                                    "minutes.")
                         break
                     if not client.halted:
@@ -484,10 +526,13 @@ class State:
                 if client.halted:               # throttled: this album is incomplete, the run ends here
                     state = "stopped"
                     message = (f"{label} slowed requests down after {n} of {len(entries)} albums. The run was "
-                               f"stopped and library checks are paused for {library.COOLDOWN // 60} minutes.")
+                               f"stopped and {checks} are paused for {library.COOLDOWN // 60} minutes.")
                     break
                 record["when"] = time.strftime("%Y-%m-%d %H:%M")
-                if not record.get("failed"):
+                if record.get("failed"):
+                    if origin != "library":         # not asked again by itself in this session
+                        self.playlist_failed[e["id"]] = record["reason"]
+                elif origin == "library":
                     store.put(e["id"], record)
                 job["results"].append({"id": e["id"], "check": record})
                 traffic = client.log.since(mark)
@@ -506,10 +551,10 @@ class State:
             halted, client.strict, client.halted, client.rate = client.halted, False, False, None
             if halted:
                 store.pause(time.time() + library.COOLDOWN)
-            self._library_report(job, state, rows, client.log.since(run_mark), client, used())
+            self._library_report(job, state, rows, client.log.since(run_mark), client, used(), origin)
         job.update(state=state, message=message)
 
-    def _library_report(self, job, state, rows, traffic, client=None, loudness_calls=None):
+    def _library_report(self, job, state, rows, traffic, client=None, loudness_calls=None, origin="library"):
         """One file per run: what was checked, how long it took and how the service answered."""
         client = client or self.client
         if not self.report_dir:
@@ -523,12 +568,195 @@ class State:
                     "selected": job["total"], "checked": len(rows),
                     "seconds": round(time.time() - job["started"], 1), "traffic": traffic, "albums": rows,
                     "favourites": {"count": len(self.favourites[1]), "shape": self.favourites[2]}
-                    if self.favourites else None}
+                    if self.favourites and origin == "library" else None}
+            if origin != "library":             # the playlist endpoints are not documented either
+                data["playlist"] = {"id": job.get("playlist"), "tracks_shape": self.playlist_shapes.get(job.get("playlist")),
+                                    "lists": {"count": len(self.playlists_read[1]), "shape": self.playlists_read[2]}
+                                    if self.playlists_read else None}
+                data["tracks"] = self._playlist_results(job.get("playlist"))
             mark = "" if client.NAME == "qobuz" else f" [{client.NAME}]"
-            name = time.strftime(f"_library run %Y-%m-%d %H%M%S{mark}.json", time.localtime(job["started"]))
+            name = time.strftime(f"_{origin} run %Y-%m-%d %H%M%S{mark}.json", time.localtime(job["started"]))
             (path / name).write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
+
+    # ---------------------------------------------------------- playlists
+
+    def _lists(self, refresh=False):
+        client = self.client
+        if not client.PLAYLISTS:
+            raise ValueError(f"Playlist checks are not available for {client.LABEL} yet.")
+        if refresh or not self.playlists_read or time.time() - self.playlists_read[0] > 600:
+            items, shape = client.playlists(playlists.MAX_LISTS, playlists.PAGE)
+            entries = [playlists.entry(p) for p in items]
+            self.playlists_read = (time.time(), entries, shape)
+            self.lists.keep_only(e["id"] for e in entries)
+            self._playlist_note()
+        if client.NAME not in self.compared_read:
+            self.compared_read.add(client.NAME)
+            if self.report_dir and not self.demo:       # comparisons made before the playlists existed
+                playlists.import_reports(self.compared[client.NAME], self.report_dir, client.NAME)
+        return self.playlists_read[1]
+
+    def _rows(self, entry, refresh=False):
+        """The tracks of a playlist: as stored, or read when it is new, changed or asked for."""
+        rows = None if refresh else self.lists.get(entry["id"], entry["stamp"])
+        if rows is None:
+            tracks, shape = self.client.playlist_tracks(entry["id"], playlists.MAX_TRACKS, playlists.PAGE)
+            rows = [playlists.row(t, self.client.album_url) for t in tracks]
+            self.playlist_shapes[entry["id"]] = dict(shape or {}, listed=entry["tracks"], read=len(rows),
+                                                     without_album=sum(1 for r in rows if not r["album"]))
+            self.lists.put(entry["id"], entry["stamp"], rows)
+            self._playlist_note()
+        return rows
+
+    def _playlist_results(self, playlist_id):
+        """Every track of a playlist with its result as it stands, for the report of a run: what
+        the interface shows, so a run can be looked at without the files in the user profile."""
+        rows = self.lists.get(playlist_id) or []
+        out = []
+        for r in rows:
+            c, album = self._check(r) or {}, r.get("album") or {}
+            mine, best = c.get("mine") or {}, c.get("best") or {}
+            out.append({"title": r["title"], "artist": r["artist"], "album_id": album.get("id"), "album": album.get("label"),
+                        "format": album.get("format"), "kind": c.get("kind"), "only": c.get("only"),
+                        "dynamics": mine.get("dynamics"), "best_id": best.get("id"), "best": best.get("label"),
+                        "best_format": best.get("format"), "best_dynamics": best.get("dynamics"), "gain": c.get("gain"),
+                        "same_master": c.get("same_master"), "editions": c.get("editions"), "reason": c.get("reason"),
+                        "origin": c.get("origin"), "compared": c.get("when")})
+        return out
+
+    def _playlist_note(self):
+        """How the service answered the playlist requests: names of fields and counts, no content.
+        The endpoints are not documented, so this file shows whether they are read correctly."""
+        if not self.report_dir or self.demo:
+            return
+        try:
+            path = Path(self.report_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            data = {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "version": __version__, "service": self.client.NAME,
+                    "lists": {"count": len(self.playlists_read[1]), "shape": self.playlists_read[2]}
+                    if self.playlists_read else None,
+                    "tracks": self.playlist_shapes}
+            (path / "_playlists read.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _check(self, row):
+        """The stored result for one track of a playlist, or None when its album is not compared yet."""
+        album = row.get("album")
+        if not album:
+            return {"kind": "other", "reason": f"{self.client.LABEL} names no album for this track."}
+        rec = self.compared[self.client.NAME].find(album["id"])
+        if rec is None:
+            why = self.playlist_failed.get(album["id"])
+            return {"kind": "other", "failed": True, "reason": why} if why else None
+        return playlists.outcome(rec, album["id"], row, self.client.LABEL)
+
+    def _todo(self, rows):
+        """Albums of a playlist that still need a comparison, in the order of the playlist."""
+        seen, out = set(), []
+        compared = self.compared[self.client.NAME]
+        for r in rows:
+            album = r.get("album")
+            if album and album["id"] not in seen:
+                seen.add(album["id"])
+                if compared.find(album["id"]) is None and album["id"] not in self.playlist_failed:
+                    out.append(album)
+        return out
+
+    def _playlist_state(self, entry, rows):
+        """A playlist with what is known about its tracks (rows=None: not read yet)."""
+        out = {k: entry[k] for k in ("id", "name", "tracks", "updated", "owner", "covers")}
+        if rows is None:
+            return dict(out, read=False)
+        albums = {r["album"]["id"] for r in rows if r.get("album")}
+        if not out["covers"]:                           # no picture from the service: the first four albums
+            out["covers"] = list(dict.fromkeys(r["album"]["cover"] for r in rows if r.get("album") and r["album"]["cover"]))[:4]
+        return dict(out, read=True, tracks=len(rows), albums=len(albums), todo_albums=len(self._todo(rows)),
+                    summary=playlists.summary([self._check(r) for r in rows]))
+
+    def _playlist_frame(self):
+        client, job = self.client, self.library_job
+        running = job if job and job["state"] == "running" else None
+        return {"limit": library.LIMIT, "min_gain": library.MIN_GAIN, "rate": self.library_rate,
+                "paused": max(self.store.paused(), client.blocked()), "cooldown_minutes": library.COOLDOWN // 60,
+                "run": running["id"] if running and running["kind"] == "playlist" else None,
+                "run_playlist": running.get("playlist") if running and running["kind"] == "playlist" else None,
+                "busy": bool(running and running["kind"] != "playlist")}
+
+    def playlists(self, refresh=False):
+        """The playlists of the account; those whose tracks were read before come with their result."""
+        if not self.client.PLAYLISTS:
+            return {"available": False, "playlists": []}
+        entries = self._lists(refresh)
+        states = [self._playlist_state(e, self.lists.get(e["id"], e["stamp"])) for e in entries]
+        return dict(self._playlist_frame(), available=True, playlists=states)
+
+    def _playlist_entry(self, playlist_id):
+        entry = next((e for e in self._lists() if e["id"] == str(playlist_id)), None)
+        if entry is None:
+            raise ValueError("This playlist is no longer on your account. Refresh the list.")
+        return entry
+
+    def playlist(self, playlist_id, refresh=False):
+        """One playlist with its tracks and the result of each, as far as its album is compared."""
+        entry = self._playlist_entry(playlist_id)
+        rows = self._rows(entry, refresh)
+        tracks = [dict({k: r[k] for k in ("id", "title", "artist", "album")}, check=self._check(r)) for r in rows]
+        return dict(self._playlist_frame(), playlist=self._playlist_state(entry, rows), tracks=tracks,
+                    todo=[a["id"] for a in self._todo(rows)])
+
+    def playlist_found(self, kind):
+        """Every track with this result over all playlists read so far, by playlist - where the
+        numbers in the tiles come from. No request to the service beyond the list itself."""
+        if kind not in ("master", "resolution", "best", "other"):
+            raise ValueError("unknown result")
+        groups = []
+        for entry in self._lists():
+            rows = self.lists.get(entry["id"], entry["stamp"])
+            hits = []
+            for r in rows or []:
+                check = self._check(r)
+                if check and check.get("kind") == kind:
+                    hits.append(dict({k: r[k] for k in ("id", "title", "artist", "album")}, check=check))
+            if hits:
+                groups.append({"playlist": {k: entry[k] for k in ("id", "name")}, "tracks": hits})
+        return dict(self._playlist_frame(), kind=kind, groups=groups, tracks=sum(len(g["tracks"]) for g in groups))
+
+    def playlist_check(self, body):
+        """Starts a run for a playlist: the next albums that are not compared yet, or the ones
+        named in ids (to check them again)."""
+        entry = self._playlist_entry(body.get("id"))
+        wait = max(self.store.paused(), self.client.blocked())
+        if wait:
+            raise ValueError(f"{self.client.LABEL} slowed requests down or turned one down. Checks are "
+                             f"paused for another {max(1, round(wait / 60))} minute(s).")
+        rows = self._rows(entry)
+        albums = {r["album"]["id"]: r["album"] for r in rows if r.get("album")}
+        ids = list(collections.OrderedDict.fromkeys(str(i) for i in (body.get("ids") or [])))
+        if ids:
+            if len(ids) > library.LIMIT:
+                raise ValueError(f"At most {library.LIMIT} albums per run.")
+            if any(i not in albums for i in ids):
+                raise ValueError("Some of these albums are no longer in the playlist. Refresh it.")
+            entries = [albums[i] for i in ids]
+        else:
+            entries = self._todo(rows)[:library.LIMIT]
+        if not entries:
+            raise ValueError("Every album of this playlist is compared already.")
+        with self.lock:
+            if self.library_job and self.library_job["state"] == "running":
+                raise ValueError("A playlist check is already running." if self.library_job["kind"] == "playlist"
+                                 else "A library check is running. Start the playlist check when it has finished.")
+            job_id = secrets.token_urlsafe(8)
+            job = {"id": job_id, "kind": "playlist", "playlist": entry["id"], "state": "running", "stage": "search",
+                   "done": 0, "total": len(entries), "current": entries[0]["label"], "results": [], "result": None,
+                   "error": None, "message": None, "stop": False, "started": time.time(),
+                   "again": bool(ids), "covered": set()}
+            self.jobs[job_id] = self.library_job = job
+        self.pool.submit(self._run_library, job, entries, "playlist")
+        return {"job": job_id}
 
     def open(self, body):
         url = str(body.get("url") or "")
@@ -612,6 +840,12 @@ def make_handler(state):
                 return self._api(state.timeline)
             if url.path == "/api/library":
                 return self._api(state.library, (query.get("refresh") or [""])[0] == "1")
+            if url.path == "/api/playlists":
+                return self._api(state.playlists, (query.get("refresh") or [""])[0] == "1")
+            if url.path == "/api/playlists/found":
+                return self._api(state.playlist_found, (query.get("kind") or [""])[0])
+            if url.path == "/api/playlist":
+                return self._api(state.playlist, (query.get("id") or [""])[0], (query.get("refresh") or [""])[0] == "1")
             if url.path.startswith("/api/job/"):
                 job = state.job(url.path[len("/api/job/"):])
                 return self._send(200, job) if job else self._send(404, {"error": "unknown job"})
@@ -637,7 +871,8 @@ def make_handler(state):
                       "/api/compare": state.compare, "/api/compare/stop": state.compare_stop,
                       "/api/open": state.open, "/api/service": state.use_service,
                       "/api/library/check": state.library_check, "/api/library/stop": state.library_stop,
-                      "/api/library/forget": state.library_forget}
+                      "/api/library/forget": state.library_forget,
+                      "/api/playlists/check": state.playlist_check, "/api/playlists/stop": state.library_stop}
             if url.path in routes:
                 return self._api(routes[url.path], body)
             return self._send(404, {"error": "not found"})

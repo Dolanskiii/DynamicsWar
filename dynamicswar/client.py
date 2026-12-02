@@ -122,6 +122,7 @@ class Traffic:
 
     BASE_RATE = None                # requests per second outside library runs (None: no limit)
     LIBRARY = True                  # library checks are available for this service
+    PLAYLISTS = False               # playlist checks are available for this service
     LIBRARY_CALLS = None            # loudness requests after which a library run ends by itself
     LAZY = False                    # True: loudness is read in a step of its own (see measure)
     refusal = None                  # what the user is told about the last request the service turned down
@@ -212,6 +213,7 @@ class Client(Traffic, core.Qobuz):
     duration, loudness and peak)."""
 
     NAME, LABEL = "qobuz", "Qobuz"
+    PLAYLISTS = True
     OPEN_PREFIXES = ("https://play.qobuz.com/", "https://open.qobuz.com/", "https://www.qobuz.com/")
 
     def __init__(self, cfg, fetch=core.http_fetch, save=lambda cfg: None, retries=2, pause=0.6):
@@ -325,6 +327,49 @@ class Client(Traffic, core.Qobuz):
             if (isinstance(total, int) and len(items) >= total) or len(got) < page:
                 break
         return items, shape
+
+    @staticmethod
+    def _shape(data, key, got):
+        """Describes a raw answer for the diagnostic report (names of fields, no content)."""
+        block = data.get(key) if isinstance(data, dict) else None
+        block = block if isinstance(block, dict) else {}
+        return {"keys": sorted(map(str, data))[:40] if isinstance(data, dict) else type(data).__name__,
+                f"{key}_keys": sorted(map(str, block))[:20], "total": block.get("total"),
+                "limit": block.get("limit"), "item_keys": sorted(map(str, got[0]))[:80] if got else []}
+
+    def _pages(self, endpoint, key, max_items, page, **params):
+        """Reads a list page by page. Returns (items, first answer, shape). The server may return
+        fewer entries per page than asked for; with a total in the answer the reading goes on
+        until it is reached, without one it ends at the first page that is not full."""
+        items, seen, first, shape = [], set(), None, None
+        while len(items) < max_items:
+            data = self.call(endpoint, limit=page, offset=len(items), **params)
+            block = data.get(key) if isinstance(data, dict) else None
+            block = block if isinstance(block, dict) else {}
+            got = [it for it in (block.get("items") or []) if isinstance(it, dict)]
+            if first is None:
+                first, shape = (data if isinstance(data, dict) else {}), self._shape(data, key, got)
+            new = [it for it in got if (it.get("playlist_track_id") or it.get("id"), it.get("position")) not in seen]
+            if not new:
+                break
+            seen.update((it.get("playlist_track_id") or it.get("id"), it.get("position")) for it in new)
+            items += new
+            total = block.get("total")
+            if (len(items) >= total) if isinstance(total, int) else (len(got) < page):
+                break
+        return items[:max_items], first, shape
+
+    def playlists(self, max_items=500, page=100):
+        """The playlists of the account (own and subscribed). Returns (items, shape); shape
+        describes the raw answer for the diagnostic report, because the endpoint is not documented."""
+        items, _, shape = self._pages("playlist/getUserPlaylists", "playlists", max_items, page)
+        return [it for it in items if it.get("id")], shape
+
+    def playlist_tracks(self, playlist_id, max_tracks=2000, page=100):
+        """The tracks of a playlist, each with the album it is taken from. Returns (tracks, shape)."""
+        items, _, shape = self._pages("playlist/get", "tracks", max_tracks, page,
+                                      playlist_id=playlist_id, extra="tracks")
+        return [it for it in items if it.get("id")], shape
 
     def albums_with_track(self, query, max_items=100):
         """Albums on which a track occurs. The first hundred hits are enough to find editions;

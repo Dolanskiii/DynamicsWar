@@ -9,6 +9,18 @@ from pathlib import Path
 from . import discover, editions, library
 
 
+# How the dynamics value of an edition is worked out: 1 = plain mean over the tracks, 2 = mean
+# weighted by track length. Entries carry the number, so a value of an earlier kind is replaced
+# as soon as the same album is replayed from its report or compared again.
+CALC = 2
+
+
+def _order(entry):
+    """Which of two entries for the same album stays: the later kind of value, then the later
+    comparison."""
+    return (entry.get("calc") or 1, str(entry.get("when")))
+
+
 def _year(v):
     y = str(v.get("year") or "")[:4]
     return int(y) if y.isdigit() else None
@@ -50,7 +62,7 @@ def record(result, query=None, when=None, service=None):
             "best": {"id": str(best["id"]), "label": best["label"], "format": best["format"], "bits": best["bits"],
                      "dynamics": best["dynamics"], "level": mark.get("level"), "verdict": mark.get("label")},
             "lowest": min(values), "editions": len(eds),
-            "when": when or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "when": when or time.strftime("%Y-%m-%d %H:%M:%S"), "calc": CALC,
             "query": query if query["title"] else None}
 
 
@@ -78,7 +90,7 @@ class Store:
             return False
         with self.lock:
             old = self.items.get(entry["key"])
-            if old and str(old.get("when")) > str(entry.get("when")):
+            if old and _order(old) > _order(entry):
                 return False
             self.items[entry["key"]] = entry
             if save:
@@ -91,7 +103,7 @@ class Store:
         # a second window (another service) may have added entries since this one read the file
         for key, entry in self._read().items():
             mine = self.items.get(key)
-            if isinstance(entry, dict) and (mine is None or str(entry.get("when")) > str(mine.get("when"))):
+            if isinstance(entry, dict) and (mine is None or _order(entry) > _order(mine)):
                 self.items[key] = entry
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +145,7 @@ def import_reports(store, folder):
                 continue                                    # some other file, not a report of a comparison
             query = report["query"]
             service = report.get("service") if isinstance(report.get("service"), str) else "qobuz"
-            result = (editions.compare(report["albums"], query.get("title"), service.capitalize())
+            result = (editions.compare(report["albums"], query.get("title"), service.capitalize(), query.get("artist"))
                       if isinstance(report.get("albums"), list) and report["albums"] else report.get("result") or {})
             taken += store.add(record(result, query, report.get("when"), service), save=False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

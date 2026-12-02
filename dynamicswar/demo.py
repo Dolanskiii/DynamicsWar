@@ -4,13 +4,15 @@ A stand-in for the Qobuz API with invented artists, albums and values, so the in
 can be tried and tested without an account. Nothing here describes a real release.
 """
 import json
+import math
 import time
 import urllib.parse
 
 from . import core
 
 APP_ID = "123456789"
-ARTISTS = {1: "The Paper Lanterns", 2: "Mara Voss", 3: "Paper Lantern Tribute Band"}
+ARTISTS = {1: "The Paper Lanterns", 2: "Mara Voss", 3: "Paper Lantern Tribute Band",
+           4: "Juniper Row", 5: "Static Bloom"}
 
 SONGS = ["Harbour Lights", "Slow Train North", "Glass Morning", "Kites", "The Long Field",
          "Northern Lights", "Ash and Ember", "Copper Wire", "Last Ferry Home"]
@@ -28,6 +30,30 @@ WOBBLE = {
 # of an album and a live album.
 FAVOURITES = ["1002", "1007", "2002", "1020", "1030", "1008"]
 MARA = ["Paper Boats", "Salt", "Low Winter Sun", "Telegraph", "Anchors", "Blue Hour", "Tide Tables"]
+# The demo account's playlists: (album, track number) pairs. Between them they show every result -
+# a better master, the same master in hi-res, the best edition, an only edition, a bonus track,
+# a live take and a single.
+PLAYLISTS = [
+    (501, "Late Night Drive", "2026-11-22", [("1002", 1), ("1002", 6), ("2002", 3), ("2002", 7), ("1020", 2), ("1030", 1),
+                                              ("1007", 4), ("1007", 13), ("1021", 5), ("1008", 9), ("1011", 2), ("1003", 8)]),
+    (502, "Sunday Morning", "2026-09-30", [("1021", 1), ("1021", 4), ("2003", 2), ("2003", 9), ("1030", 3), ("1004", 3)]),
+    (503, "Workout", "2026-11-18", [("1007", 2), ("1007", 7), ("1002", 9), ("2001", 5), ("1020", 6), ("1009", 2),
+                                     ("1005", 5), ("1006", 1)]),
+]
+
+# Albums with one edition each, spread over the decades: compared one after the other they give
+# the timeline its medians and its trend line. (id, title, artist, year, dynamics in dB, bits, kHz)
+DECADES = [
+    ("4001", "Orchard", 4, 1972, 11.2, 16, 44.1), ("4002", "Signal Fires", 4, 1984, 11.0, 16, 44.1),
+    ("4003", "Night Ferry", 4, 1988, 9.8, 16, 44.1), ("4004", "Late Bloomers", 4, 1991, 9.6, 16, 44.1),
+    ("5001", "Tape Hiss", 5, 1994, 9.1, 16, 44.1), ("5002", "Second Floor", 5, 1997, 8.0, 16, 44.1),
+    ("5003", "Overpass", 5, 2002, 7.4, 16, 44.1), ("5004", "Neon Hours", 5, 2006, 6.2, 16, 44.1),
+    ("5005", "Loud Rooms", 5, 2009, 6.9, 24, 44.1), ("5006", "Daylight Saving", 5, 2014, 7.6, 24, 48),
+    ("5007", "Soft Machines", 5, 2017, 8.9, 24, 96),
+]
+FIRST = ["Amber", "Hollow", "Paper", "Silver", "Quiet", "Distant", "Winter"]
+SECOND = ["Stations", "Rivers", "Windows", "Engines", "Gardens", "Signals", "Harbours", "Mirrors",
+          "Letters", "Bridges", "Lanterns"]
 
 
 def _cover(text, hue):
@@ -131,6 +157,16 @@ def _catalogue():
                + [_track(0, t, -9.5, 0.99) for t in ("Driftwood", "Sandbar", "Low Water")],
                24, 44.1, version="Deluxe", year="2019-09-13", stream="2020-03-06", label="Saltwater",
                copyright_="2019 Saltwater", hue=330),
+    ] + [
+        _album(one, title, artist, [
+            _track(i + 1, f"{FIRST[(6 * k + i) % 7]} {SECOND[(6 * k + i) % 11]}",
+                   dynamics - 18 - 20 * math.log10(0.97) + wobble, 0.97)
+            for i, wobble in enumerate([0.0, -0.4, 0.3, -0.2, 0.5, -0.3])],
+               bits, rate, year=f"{year}-04-12", stream="2016-01-15",
+               label="Juniper" if artist == 4 else "Bloom House",
+               copyright_=f"{year} {'Juniper' if artist == 4 else 'Bloom House'}", hue=(40 + 29 * k) % 360)
+        for k, (one, title, artist, year, dynamics, bits, rate) in enumerate(DECADES)
+    ] + [
         _album("3001", nl, 3, [_track(i, s, -11.0, 1.0) for i, s in enumerate(SONGS[:5], 1)],
                year="2005-01-01", label="Budget Covers", copyright_="2005 Budget Covers", hue=0),
     ]
@@ -191,6 +227,25 @@ class DemoQobuz:
         if endpoint == "favorite/getUserFavorites":
             items = [self._light(self.albums[i]) for i in FAVOURITES] if params.get("type") == "albums" else []
             return json.dumps({"albums": self._block(items, params)}).encode()
+        if endpoint == "playlist/getUserPlaylists":
+            items = [{"id": one, "name": name, "tracks_count": len(picks), "owner": {"id": 1, "name": "Demo"},
+                      "updated_at": int(time.mktime(time.strptime(day, "%Y-%m-%d"))),
+                      "images300": list(dict.fromkeys(self.albums[a]["image"]["small"] for a, _ in picks))[:4]}
+                     for one, name, day, picks in PLAYLISTS]
+            return json.dumps({"playlists": self._block(items, params)}).encode()
+        if endpoint == "playlist/get":
+            found = next((p for p in PLAYLISTS if str(p[0]) == str(params.get("playlist_id"))), None)
+            if not found:
+                raise core.ApiError(404, "No result matching given argument")
+            items = []
+            for pos, (a, n) in enumerate(found[3], 1):
+                album = self.albums[a]
+                t = album["tracks"]["items"][n - 1]
+                items.append(dict(t, position=pos, performer=album["artist"], album=self._light(album),
+                                  maximum_bit_depth=album["maximum_bit_depth"],
+                                  maximum_sampling_rate=album["maximum_sampling_rate"]))
+            return json.dumps({"id": found[0], "name": found[1], "tracks_count": len(items),
+                               "tracks": self._block(items, params)}).encode()
         if endpoint == "album/get":
             album = self.albums.get(str(params.get("album_id")))
             if not album:

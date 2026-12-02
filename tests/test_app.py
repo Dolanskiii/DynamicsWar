@@ -8,7 +8,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from dynamicswar import core, demo, discover, editions, server
+from dynamicswar import core, demo, discover, editions, history, playlists, server
 from dynamicswar.client import Client
 
 
@@ -531,6 +531,22 @@ class ServerTests(unittest.TestCase):
             self.assertFalse(offered["1020"]["taken"])                  # another album of the artist
             self.assertNotIn("3001", {o["id"] for o in report["offered"] if o["taken"]})
 
+    def test_report_notes_availability_and_explicit_marks(self):
+        # not read by the comparison; written down to see whether such editions turn up at all
+        import tempfile
+        from pathlib import Path
+        one = album("9", "X", [dict(track("One", -8.0), streamable=False, parental_warning=True), track("Two", -8.0)])
+        one.update(streamable=True, purchasable=False, parental_warning=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.state.report_dir = tmp
+            self.state._report({"artist": "A", "title": "X"}, {}, [], [one, album("10", "X", [track("One", -8.0)])], {})
+            first, second = json.loads((Path(tmp) / "A - X.json").read_text("utf-8"))["albums"]
+            self.assertEqual((first["streamable"], first["purchasable"], first["parental_warning"]), (True, False, True))
+            self.assertEqual([(t["streamable"], t["parental_warning"]) for t in first["tracks"]["items"]],
+                             [(False, True), (None, None)])
+            self.assertEqual((second["streamable"], second["purchasable"], second["parental_warning"]), (None, None, None))
+            self.assertEqual(editions.compare([first, second])["found"], 2)          # still replays
+
     def test_expired_token_is_reported_as_login_needed(self):
         def fetch(url, headers=None, data=None, timeout=30):
             if "play.qobuz.com" in url:
@@ -657,14 +673,26 @@ class TimelineTests(unittest.TestCase):
         state._compare(dict(self.QUERY), lambda *a: None, time.time())
         (entry,) = state.timeline()["albums"]
         self.assertEqual((entry["artist"], entry["album"], entry["year"]), ("The Paper Lanterns", "Northern Lights", 1978))
-        self.assertEqual((entry["best"]["id"], entry["best"]["dynamics"], entry["editions"]), ("1001", 13.41, 8))
+        self.assertEqual((entry["best"]["id"], entry["best"]["dynamics"], entry["editions"]), ("1001", 13.4, 8))
+        self.assertEqual(entry["calc"], history.CALC)
         self.assertLess(entry["lowest"], 8)
         self.assertEqual(entry["query"]["ids"], ["1001"])               # a click on the point reopens the comparison
         state._compare(dict(self.QUERY), lambda *a: None, time.time())
         self.assertEqual(len(state.timeline()["albums"]), 1)            # compared twice, shown once
 
+    def test_demo_albums_of_the_decades_each_give_one_point(self):
+        # the demo catalogue's single-edition albums: none is taken for an edition of another
+        state = self.make()
+        for one, title, artist, year, dynamics, bits, rate in demo.DECADES:
+            query = {"artist": demo.ARTISTS[artist], "title": title, "artist_id": artist, "ids": [one]}
+            state._compare(query, lambda *a: None, time.time())
+        got = {e["album"]: (e["year"], e["best"]["id"], e["editions"]) for e in state.timeline()["albums"]}
+        self.assertEqual(got, {title: (year, one, 1) for one, title, artist, year, *_ in demo.DECADES})
+        for e in state.timeline()["albums"]:
+            want = next(d[4] for d in demo.DECADES if d[1] == e["album"])
+            self.assertAlmostEqual(e["best"]["dynamics"], want, delta=0.15)
+
     def test_same_best_edition_under_two_names_is_one_album(self):
-        from dynamicswar import history
         store = history.Store()
         base = {"artist": "A", "album": "Thriller", "year": 1982, "cover": "", "lowest": 9.0, "editions": 3,
                 "best": {"id": "7", "label": "Thriller 25", "format": "24/44.1", "bits": 24, "dynamics": 9.6}}
@@ -674,7 +702,6 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual([(e["album"], e["year"]) for e in store.albums()], [("Thriller", 1982)])
 
     def test_box_set_compared_with_itself_is_left_out(self):
-        from dynamicswar import history
         ed = {"id": "1", "label": "The Ten Year War", "format": "24/96", "bits": 24, "year": "2017", "dynamics": 13.3,
               "total": 66, "assessment": {"label": "Very dynamic", "level": 6}}
         result = {"album": {"title": "The Ten Year War", "artist": "Black Sabbath"},
@@ -694,6 +721,369 @@ class TimelineTests(unittest.TestCase):
             self.assertEqual([e["best"]["id"] for e in fresh.timeline()["albums"]], ["1001"])   # from the report
             again = self.make(demo=False, history_path=Path(tmp) / "h2.json", library_path=Path(tmp) / "l.json")
             self.assertEqual(len(again.timeline()["albums"]), 1)                                # from its own file
+
+
+    def test_a_value_of_an_earlier_kind_is_replaced_from_the_report(self):
+        # up to 0.7.2 the value was a plain mean. Such an entry carries no "calc"; it gives way to
+        # the replay of its report although the entry was written a moment after the report
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.make(demo=False, report_dir=tmp, history_path=Path(tmp) / "h.json", library_path=Path(tmp) / "l.json")
+            first._compare(dict(self.QUERY), lambda *a: None, time.time())
+            file = Path(tmp) / "h.json"
+            data = json.loads(file.read_text(encoding="utf-8"))
+            (key, entry), = data["albums"].items()
+            del entry["calc"]
+            entry["when"], entry["best"]["dynamics"] = "2099-01-01 00:00:00", 99.0
+            file.write_text(json.dumps(data), encoding="utf-8")
+            fresh = self.make(demo=False, report_dir=tmp, history_path=file, library_path=Path(tmp) / "l.json")
+            self.assertEqual([e["best"]["dynamics"] for e in fresh.timeline()["albums"]], [13.4])
+            # entries of the same kind: the later comparison stays, as before
+            store = history.Store()
+            newer, older = dict(entry, calc=history.CALC, when="2026-02-02 10:00:00"), dict(entry, calc=history.CALC, when="2026-01-01 10:00:00")
+            self.assertTrue(store.add(newer))
+            self.assertFalse(store.add(older))
+
+
+class PlaylistTests(unittest.TestCase):
+    def make(self, fetch=None, **kw):
+        state = server.State(cfg={}, save=lambda cfg: None, fetch=fetch or demo.DemoQobuz(delay=0),
+                             demo=kw.pop("demo", True), **kw)
+        state.library_pause, state.library_rate = 0, 0
+        return state
+
+    def wait(self, state, job):
+        for _ in range(900):
+            if state.job(job)["state"] != "running":
+                break
+            time.sleep(0.02)
+        return state.job(job)
+
+    def run_check(self, state, playlist, ids=None):
+        return self.wait(state, state.playlist_check(dict({"id": playlist}, **({"ids": ids} if ids else {})))["job"])
+
+    def tracks(self, state, playlist="501"):
+        return {(t["title"], t["album"]["id"]): t["check"] for t in state.playlist(playlist)["tracks"]}
+
+    def test_playlists_are_listed_and_opened(self):
+        state = self.make()
+        got = state.playlists()
+        self.assertTrue(got["available"])
+        self.assertEqual([(p["id"], p["name"], p["tracks"], p["read"]) for p in got["playlists"]],
+                         [("501", "Late Night Drive", 12, False), ("502", "Sunday Morning", 6, False), ("503", "Workout", 8, False)])
+        self.assertEqual(got["playlists"][0]["updated"], "2026-11-22")
+        self.assertEqual((got["limit"], got["run"], got["busy"]), (25, None, False))
+        opened = state.playlist("501")
+        self.assertEqual((opened["playlist"]["albums"], opened["playlist"]["todo_albums"]), (9, 9))
+        self.assertEqual(opened["playlist"]["summary"]["todo"], 12)
+        self.assertEqual(opened["todo"][:2], ["1002", "2002"])                  # in the order of the playlist
+        self.assertTrue(all(t["check"] is None for t in opened["tracks"]))
+        first = opened["tracks"][0]
+        self.assertEqual((first["title"], first["artist"]), ("Harbour Lights (2009 Remaster)", "The Paper Lanterns"))
+        self.assertEqual((first["album"]["label"], first["album"]["format"]), ("Northern Lights (Remastered 2009)", "16/44.1"))
+        self.assertTrue(state.playlists()["playlists"][0]["read"])               # the list knows it now
+        with self.assertRaises(ValueError):
+            state.playlist("999")
+
+    def test_every_kind_of_result_per_track(self):
+        state = self.make()
+        before = state.requests
+        job = self.run_check(state, "501")
+        self.assertEqual((job["state"], job["done"], job["total"]), ("done", 9, 9), job.get("error"))
+        # nine releases, four albums: one comparison answers for every edition of an album
+        self.assertEqual(sum(1 for r in job["results"] if r["check"]["requests"]), 4)
+        compared = sum(r["check"]["requests"] for r in job["results"])
+        # on top of the comparisons: reading the list and the tracks, and one search per album
+        self.assertTrue(compared < state.requests - before <= compared + 2 + 2 * 4, (compared, state.requests - before))
+        got = self.tracks(state)
+        up = got[("Harbour Lights (2009 Remaster)", "1002")]
+        self.assertEqual((up["kind"], up["best"]["id"], up["same_master"]), ("master", "1001", False))
+        # the track's own values, not the album's (album: 9.4 against 13.4 dB)
+        self.assertEqual((up["mine"]["dynamics"], up["best"]["dynamics"], up["gain"]), (9.7, 13.4, 3.7))
+        self.assertEqual((up["mine"]["level"], up["best"]["verdict"]), (4, "Very dynamic"))
+        self.assertEqual((up["origin"], up["query"]["title"]), ("playlist", "Northern Lights"))
+        res = got[("Low Winter Sun", "2002")]
+        self.assertEqual((res["kind"], res["same_master"]), ("resolution", True))
+        self.assertEqual(res["best"]["id"], "2001")                       # the edition of the same name, not the deluxe
+        best = got[("Nets", "1020")]
+        self.assertEqual((best["kind"], best["editions"], best["mine"]["dynamics"]), ("best", 2, 11.9))
+        only = got[("Glasshouse", "1030")]
+        self.assertEqual((only["kind"], only["only"], only["mine"]["dynamics"]), ("best", True, 10.3))
+        self.assertIn("Bonus track", got[("Night Mail", "1007")]["reason"])
+        self.assertEqual(got[("Last Ferry Home (Live at the Orpheum)", "1008")]["reason"], "Live recording")
+        self.assertEqual(got[("Night Mail", "1011")]["kind"], "other")           # from a single
+        hires = got[("Low Tide (2011 Remaster)", "1021")]                        # hi-res, but the worse master
+        self.assertEqual((hires["kind"], hires["best"]["id"], hires["best"]["format"]), ("master", "1020", "16/44.1"))
+        state_ = state.playlist("501")["playlist"]
+        self.assertEqual(state_["summary"], {"master": 5, "resolution": 2, "best": 2, "other": 3, "todo": 0})
+        self.assertEqual(state_["todo_albums"], 0)
+        # every comparison is a point in the timeline, as in the library
+        self.assertEqual(len(state.timeline()["albums"]), 4)
+
+    def test_tracks_with_one_result_over_all_playlists(self):
+        # the tiles count over all playlists, the list below them shows one: this says where
+        state = self.make()
+        self.assertEqual(state.playlist_found("master")["groups"], [])          # nothing read yet
+        self.run_check(state, "501")
+        state.playlist("502")
+        before = state.requests
+        got = state.playlist_found("master")
+        self.assertEqual(state.requests, before)                                # from what is stored
+        self.assertEqual([(g["playlist"]["name"], len(g["tracks"])) for g in got["groups"]],
+                         [("Late Night Drive", 5), ("Sunday Morning", 3)])
+        self.assertEqual(got["tracks"], 8)
+        self.assertEqual({t["check"]["kind"] for g in got["groups"] for t in g["tracks"]}, {"master"})
+        counted = sum(p["summary"]["master"] for p in state.playlists()["playlists"] if p["read"])
+        self.assertEqual(counted, got["tracks"])                                # the number in the tile
+        res = state.playlist_found("resolution")
+        self.assertEqual([(g["playlist"]["id"], [t["title"] for t in g["tracks"]]) for g in res["groups"]],
+                         [("501", ["Low Winter Sun", "Tide Tables"])])
+        with self.assertRaises(ValueError):
+            state.playlist_found("everything")
+
+    def test_compared_albums_are_not_asked_again(self):
+        state = self.make()
+        self.run_check(state, "501")
+        before = state.requests
+        other = state.playlist("502")                                           # reading its tracks: one request
+        self.assertEqual(state.requests - before, 1)
+        self.assertEqual((other["todo"], other["playlist"]["summary"]["todo"]), ([], 0))
+        self.assertEqual({t["check"]["kind"] for t in other["tracks"]}, {"master", "best", "other"})
+        with self.assertRaises(ValueError):
+            state.playlist_check({"id": "502"})                                 # nothing left to compare
+        state.playlist("502")
+        self.assertEqual(state.requests - before, 1)                            # the track list is kept
+        # checking again asks again - once per album, even when two of its editions are named
+        job = self.run_check(state, "501", ["1002", "1007", "2002"])
+        self.assertEqual([bool(r["check"]["requests"]) for r in job["results"]], [True, False, True])
+        self.assertGreater(state.requests - before, 40)
+        with self.assertRaises(ValueError):
+            state.playlist_check({"id": "501", "ids": ["4711"]})                # not in the playlist
+
+    def test_search_and_library_comparisons_count_too(self):
+        state = self.make()
+        state._compare({"artist": "The Paper Lanterns", "title": "Northern Lights", "artist_id": 1, "ids": ["1001"]},
+                       lambda *a: None, time.time())
+        lib = state.library_check({"ids": ["2002"]})["job"]
+        self.assertEqual(self.wait(state, lib)["state"], "done")
+        opened = state.playlist("501")
+        self.assertEqual(opened["todo"], ["1020", "1030", "1021"])               # the other six releases are known
+        got = {(t["title"], t["album"]["id"]): t["check"] for t in opened["tracks"]}
+        self.assertEqual((got[("Harbour Lights (2009 Remaster)", "1002")]["origin"], got[("Low Winter Sun", "2002")]["origin"]),
+                         ("search", "library"))
+        job = self.run_check(state, "501")
+        self.assertEqual((job["done"], job["total"]), (3, 3))
+        self.assertEqual([bool(r["check"]["requests"]) for r in job["results"]], [True, True, False])
+        # a library run and a playlist run do not run side by side, and neither is taken for the other
+        self.assertIsNone(state.library()["run"])
+        self.assertIsNone(state.playlists()["run"])
+
+    def test_results_and_track_lists_are_kept_between_sessions(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = dict(library_path=Path(tmp) / "library.json", history_path=Path(tmp) / "history.json")
+            first = self.make(demo=False, **paths)
+            self.run_check(first, "501")
+            self.assertTrue((Path(tmp) / "compared.json").exists() and (Path(tmp) / "playlists.json").exists())
+            again = self.make(demo=False, **paths)
+            again.client.app_id()
+            before = again.requests
+            listed = again.playlists()["playlists"][0]                          # one request for the list ...
+            self.assertEqual((listed["read"], listed["summary"]["master"], listed["todo_albums"]), (True, 5, 0))
+            self.assertEqual(again.playlist("501")["playlist"]["summary"]["todo"], 0)
+            self.assertEqual(again.requests - before, 1)                        # ... and none for tracks or albums
+            # a playlist that changed on the service is read again
+            kept = json.loads((Path(tmp) / "playlists.json").read_text("utf-8"))
+            kept["lists"]["501"]["stamp"] = "earlier"
+            (Path(tmp) / "playlists.json").write_text(json.dumps(kept), encoding="utf-8")
+            third = self.make(demo=False, **paths)
+            self.assertFalse(third.playlists()["playlists"][0]["read"])
+
+    def test_earlier_reports_need_no_new_requests(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.make(demo=False, report_dir=Path(tmp) / "debug", library_path=Path(tmp) / "a" / "library.json",
+                              history_path=Path(tmp) / "a" / "history.json")
+            first._compare({"artist": "The Paper Lanterns", "title": "Northern Lights", "artist_id": 1, "ids": ["1001"]},
+                           lambda *a: None, time.time())
+            # another profile, the same report folder: the comparison is known from its report
+            fresh = self.make(demo=False, report_dir=Path(tmp) / "debug", library_path=Path(tmp) / "b" / "library.json",
+                              history_path=Path(tmp) / "b" / "history.json")
+            got = self.tracks(fresh)
+            up = got[("Harbour Lights (2009 Remaster)", "1002")]
+            self.assertEqual((up["kind"], up["gain"], up["origin"]), ("master", 3.7, "report"))
+            self.assertIsNone(got[("Nets", "1020")])                            # no report for this album
+            note = json.loads((Path(tmp) / "debug" / "_playlists read.json").read_text("utf-8"))
+            self.assertEqual(note["lists"]["count"], 3)
+            self.assertEqual((note["tracks"]["501"]["listed"], note["tracks"]["501"]["read"]), (12, 12))
+            self.assertIn("album", note["tracks"]["501"]["item_keys"])
+            self.assertNotIn("Late Night Drive", json.dumps(note))              # names of fields, no content
+
+    def test_a_report_only_replaces_what_an_earlier_version_ranked(self):
+        store = playlists.Compared()
+        live = {"key": "a|x", "when": "2026-12-02 10:00:05", "origin": "library", "requests": 30, "made": "0.8.0",
+                "editions": {"1": {"id": "1"}}, "asked": ["1"], "order": [], "tracks": []}
+        replay = dict(live, when="2026-12-02 10:00:04", origin="report", requests=None, made="0.8.1")
+        self.assertTrue(store.add(live))
+        self.assertTrue(store.add(replay))                                       # ranked by other rules: replaced ...
+        self.assertEqual((store.find("1")["made"], store.find("1")["origin"], store.find("1")["requests"]),
+                         ("0.8.1", "library", 30))                               # ... but still the library's check
+        self.assertFalse(store.add(dict(replay, editions={})))                   # the same version: nothing new
+        self.assertTrue(store.add(dict(live, when="2026-12-03 09:00:00", origin="playlist")))
+        self.assertEqual(store.find("1")["origin"], "playlist")
+        self.assertIsNone(store.find("2"))
+
+    def test_practically_tied_masters_are_ranked_by_resolution(self):
+        # measured: "When We All Fall Asleep" in 16/44.1 stood before the 24/44.1 edition for 0.15 dB
+        names = SONGS[:4]
+        def ed(one, gains, bits=16, rate=44.1, extra=()):
+            return album(one, "X", [track(n, g) for n, g in zip(names, gains)] + list(extra), bits, rate)
+        cd = ed("cd", [-8.0, -8.4, -7.9, -8.3])                                 # 0.15 dB more dynamic on average ...
+        hires = ed("hi", [-8.3, -8.2, -8.4, -8.3], 24, 44.1)                    # ... but another master, in 24 bit
+        res = editions.compare([cd, hires], "X")["groups"][0]
+        self.assertEqual([(v["id"], v["same_as"]) for v in res["ranked"]], [("hi", None), ("cd", None)])
+        self.assertIn("practically tied (0.15 dB apart). The higher resolution ranks first.", res["verdict"])
+        self.assertIn("ranked first for its higher resolution", res["ranked"][0]["reasons"][0])
+        self.assertEqual(res["ranked"][1]["reasons"][0],
+                         "0.15 dB more dynamic than #1 - practically tied, and #1 has the higher resolution.")
+        # half a dB or more is a difference: the more dynamic master leads, whatever its resolution
+        clear = ed("cd", [-7.5, -7.9, -7.4, -7.8])
+        res = editions.compare([clear, hires], "X")["groups"][0]
+        self.assertEqual([v["id"] for v in res["ranked"]], ["cd", "hi"])
+        self.assertIn("has the widest dynamics", res["verdict"])
+        # tied in the same resolution: the more dynamic one, not the one with more tracks
+        long = ed("long", [-8.3, -8.2, -8.4, -8.3], extra=[track(f"Bonus {c}", -8.0) for c in "KLM"])
+        res = editions.compare([cd, long], "X")["groups"][0]
+        self.assertEqual([v["id"] for v in res["ranked"]], ["cd", "long"])
+        self.assertIn("Let your ears decide.", res["verdict"])
+        # a band reaches less than half a dB below its best: the third one is no part of it
+        mid = ed("mid", [-8.4, -8.5, -8.3, -8.6], 24, 44.1)                     # 0.3 dB below cd
+        low = ed("low", [-8.6, -8.9, -8.7, -8.8], 24, 96)                       # 0.6 dB below cd, 0.3 below mid
+        res = editions.compare([cd, mid, low], "X")["groups"][0]
+        self.assertEqual([v["id"] for v in res["ranked"]], ["mid", "cd", "low"])
+        # only first place is shared: further down the more dynamic master stays ahead
+        top = ed("top", [-6.0, -6.4, -5.9, -6.3])
+        res = editions.compare([top, cd, mid], "X")["groups"][0]
+        self.assertEqual([v["id"] for v in res["ranked"]], ["top", "cd", "mid"])
+        self.assertIn("less dynamic than #1", res["ranked"][2]["reasons"][0])
+        # a re-recording is another performance: its resolution does not put it before the original
+        again = album("tv", "X (Taylor's Version)", [track(n, g) for n, g in zip(names, [-8.2, -8.4, -8.3, -8.4])], 24, 48)
+        res = editions.compare([cd, hires, again], "X")["groups"][0]
+        self.assertEqual([(v["id"], v["rerecorded"]) for v in res["ranked"]], [("hi", False), ("cd", False), ("tv", True)])
+        res = editions.compare([cd, again], "X")["groups"][0]
+        self.assertEqual([v["id"] for v in res["ranked"]], ["cd", "tv"])
+        self.assertIn("Let your ears decide.", res["verdict"])
+        # the library and the playlists follow: the 16-bit edition is no longer "the best"
+        from dynamicswar import library
+        got = library.outcome(editions.compare([cd, hires], "X"), "cd")
+        self.assertEqual((got["kind"], got["best"]["id"], got["same_master"], got["gain"]), ("resolution", "hi", False, -0.2))
+
+    def test_album_of_the_same_name_by_someone_else_is_not_the_album(self):
+        # measured: "Greatest Hits" by Queen Ekanem (12 tracks) stood for Queen's (17 tracks), and
+        # Queen's own release was "not this album"; the same with "Please Please Me" on ukulele
+        mine = album("1", "Greatest Hits", songs(-8.0))
+        other = dict(album("2", "Greatest Hits", [track(f"Other {c}", -9.0) for c in "ABCD"]),
+                     artist={"name": "Band Ekanem", "id": 2})
+        self.assertEqual(editions.compare([mine, other], "Greatest Hits")["album"]["artist"], "Band Ekanem")   # by size alone
+        for asked in ("Band", "The Band", "band"):
+            res = editions.compare([mine, other], "Greatest Hits", artist=asked)
+            self.assertEqual((res["album"]["artist"], res["album"]["tracks"]), ("Band", 8))
+            self.assertEqual([(v["id"], v["excluded_reason"][:14]) for v in res["excluded"]], [("2", "Not this album")])
+        # nobody of that name among the releases: as before, rather than no album at all
+        self.assertEqual(editions.compare([mine, other], "Greatest Hits", artist="Someone")["album"]["artist"], "Band Ekanem")
+        rec = playlists.record(editions.compare([mine, other], "Greatest Hits", artist="Band"), {"title": "Greatest Hits", "ids": ["1"]})
+        got = playlists.outcome(rec, "1", {"id": None, "isrc": None, "key": "song a"})
+        self.assertEqual((got["kind"], got["only"]), ("best", True))
+
+    def test_alternate_take_on_a_lone_edition_still_has_its_value(self):
+        # "Rock with You (Single Version)" on the only edition of "Off The Wall" was shown without a value
+        one = album("9", "X", [track("Song A", -8.0, 1.0), track("Song B", -6.0, 1.0, version="Single Version"),
+                               track("Song C", -8.0, 1.0)])
+        rec = playlists.record(editions.compare([one], "X"), {"title": "X", "ids": ["9"]})
+        got = playlists.outcome(rec, "9", {"id": None, "isrc": None, "key": "song b"})
+        self.assertEqual((got["kind"], got["only"], got["mine"]["dynamics"]), ("best", True, 12.0))
+
+    def test_single_without_another_edition_is_the_only_edition(self):
+        # measured on the first real playlists: 8 of 25 releases were singles that belong to no album
+        def check(release_type, title="Lighthouse"):
+            one = album("9", title, [dict(track(title, -8.0, 0.9), id=901)], release_type=release_type)
+            rec = playlists.record(editions.compare([one], title), {"title": title, "ids": ["9"]})
+            return playlists.outcome(rec, "9", {"id": "901", "isrc": None, "key": core.split_title(title)[0]})
+        single = check("single")
+        self.assertEqual((single["kind"], single["only"]), ("best", True))
+        self.assertAlmostEqual(single["mine"]["dynamics"], 9.1, places=1)      # the track's own value is shown
+        self.assertEqual(single["mine"]["verdict"], "Moderately compressed")
+        self.assertEqual(check("album")["only"], True)
+        box = check("compilation")                                              # here an album behind it is likely
+        self.assertEqual(box["kind"], "other")
+        self.assertIn("compilation or box set", box["reason"])
+
+    def test_report_of_a_run_lists_every_track_with_its_result(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self.make(demo=False, report_dir=Path(tmp) / "debug", library_path=Path(tmp) / "library.json",
+                              history_path=Path(tmp) / "history.json")
+            self.run_check(state, "501")
+            (file,) = (Path(tmp) / "debug").glob("_playlist run *.json")
+            report = json.loads(file.read_text("utf-8"))
+            self.assertEqual((report["playlist"]["id"], report["checked"], len(report["tracks"])), ("501", 4, 12))
+            rows = {(t["title"], t["album_id"]): t for t in report["tracks"]}
+            up = rows[("Harbour Lights (2009 Remaster)", "1002")]
+            self.assertEqual((up["kind"], up["dynamics"], up["best_id"], up["best_dynamics"], up["gain"]),
+                             ("master", 9.7, "1001", 13.4, 3.7))
+            self.assertEqual((up["album"], up["format"], up["best_format"]), ("Northern Lights (Remastered 2009)", "16/44.1", "16/44.1"))
+            self.assertEqual(rows[("Last Ferry Home (Live at the Orpheum)", "1008")]["reason"], "Live recording")
+            self.assertTrue(rows[("Glasshouse", "1030")]["only"])
+            self.assertNotIn("user_auth_token", file.read_text("utf-8"))
+
+    def test_long_playlists_are_read_page_by_page(self):
+        inner = demo.DemoQobuz(delay=0)
+
+        def capped(url, headers=None, data=None, timeout=30):      # the server returns five per page, whatever is asked
+            if "playlist/get?" in url:
+                url = url.replace("limit=100", "limit=5")
+            return inner(url, headers, data, timeout)
+        state = self.make(fetch=capped)
+        state.client.app_id()
+        before = state.requests
+        self.assertEqual(len(state.playlist("501")["tracks"]), 12)
+        self.assertEqual(state.requests - before, 1 + 3)                        # the list, then three pages of tracks
+
+    def test_failed_album_is_not_asked_again_by_itself(self):
+        inner, broken = demo.DemoQobuz(delay=0), {"on": True}
+
+        def fetch(url, headers=None, data=None, timeout=30):
+            if broken["on"] and "catalog/search" in url and "Glasshouse" in url:
+                raise core.ApiError(400, "Bad request")
+            return inner(url, headers, data, timeout)
+        state = self.make(fetch=fetch)
+        job = self.run_check(state, "501")
+        self.assertEqual(job["state"], "done")
+        failed = self.tracks(state)[("Glasshouse", "1030")]
+        self.assertEqual((failed["kind"], failed["failed"]), ("other", True))
+        self.assertIn("400", failed["reason"])
+        self.assertEqual(state.playlist("501")["todo"], [])                     # not queued again by itself ...
+        broken["on"] = False
+        self.run_check(state, "501", ["1030"])                                  # ... but "check again" works
+        self.assertEqual(self.tracks(state)[("Glasshouse", "1030")]["kind"], "best")
+
+    def test_release_the_service_no_longer_returns(self):
+        inner = demo.DemoQobuz(delay=0)
+
+        def fetch(url, headers=None, data=None, timeout=30):
+            if "album_id=1030" in url:
+                raise core.ApiError(404, "No result matching given argument")
+            return inner(url, headers, data, timeout)
+        state = self.make(fetch=fetch)
+        self.run_check(state, "501")
+        gone = self.tracks(state)[("Glasshouse", "1030")]
+        self.assertEqual(gone["kind"], "other")
+        self.assertIn("did not return this release", gone["reason"])
+        self.assertEqual(state.playlist("501")["todo"], [])                     # compared: it is not asked for forever
 
 
 class LibraryTests(unittest.TestCase):

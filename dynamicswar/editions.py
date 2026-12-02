@@ -126,12 +126,23 @@ def describe(album_json):
     return v
 
 
-def choose_anchor(versions):
+def artist_key(name):
+    key = core.norm(name)
+    return key[4:] if key.startswith("the ") else key
+
+
+def choose_anchor(versions, artist=None):
     """The release that stands for the album itself: among the releases carrying the album's
     name, the smallest regular one whose tracks most others contain as well. Deluxe editions
-    contain the album, so the album wins even when deluxe editions are in the majority."""
+    contain the album, so the album wins even when deluxe editions are in the majority.
+
+    artist: who the album was asked for. A release of the same name by someone else must not
+    stand for it - measured: "Greatest Hits" by Queen Ekanem (12 tracks) became the album
+    instead of Queen's (17), and Queen's own release was then "not this album"."""
     plain = [v for v in versions if not v["kind"]] or list(versions)
     plain = [v for v in plain if v["exact"]] or plain
+    if artist:
+        plain = [v for v in plain if artist_key(v["artist"]) == artist_key(artist)] or plain
     cands = [v for v in plain if v["release_type"] not in SINGLE_TYPES and len(v["tracks"]) >= 4] or plain
 
     def coverage(a):
@@ -190,7 +201,7 @@ def match_album(anchor, v):
     return out
 
 
-def classify(versions, want_key=None):
+def classify(versions, want_key=None, artist=None):
     """Sets group ('standard' / 'expanded' / 'excluded') and the reason on every release.
 
     A release counts as an edition of the album when it contains (nearly) all of the album's
@@ -202,7 +213,7 @@ def classify(versions, want_key=None):
         v["foreign"] = not (v["exact"] or v["key"].startswith(want_key + " "))
         if not v["exact"] and not v["kind"]:        # another name: the whole title may say 'Live at ...'
             v["kind"] = text_kind(v["full_title"])
-    anchor = choose_anchor(versions)
+    anchor = choose_anchor(versions, artist)
     album = anchor["tracks"]
     size = len(album)
     need = max(1, size - max(1 if size >= 7 else 0, int(0.15 * size)))
@@ -252,7 +263,7 @@ def classify(versions, want_key=None):
     return anchor
 
 
-def needed(album_jsons, title=None):
+def needed(album_jsons, title=None, artist=None):
     """Which tracks the ranking will read: for every release that counts as an edition of the
     album, its takes of the album's own tracks. Returns [(album_json, [track ids])].
 
@@ -263,7 +274,7 @@ def needed(album_jsons, title=None):
     pairs = [(a, v) for a, v in pairs if v["tracks"]]
     if not pairs:
         return []
-    classify([v for _, v in pairs], album_key(title) if title else None)
+    classify([v for _, v in pairs], album_key(title) if title else None, artist)
     return [(a, [t["id"] for t in v["on_album"].values() if t.get("id") is not None])
             for a, v in pairs if v["group"] != "excluded"]
 
@@ -332,9 +343,10 @@ def reasons(v, ranked):
         others = [o for o in ranked[1:] if o["same_as"] != 1]
         if others:
             nxt = others[0]
-            if abs(nxt["delta"]) < 0.5:
-                out.append(f"Practically tied with #{nxt['rank']} ({fmt(abs(nxt['delta']), 2)} dB apart) "
-                           "- let your ears decide.")
+            if abs(nxt["delta"]) < core.TIED:
+                out.append(f"Practically tied with #{nxt['rank']} ({fmt(abs(nxt['delta']), 2)} dB apart) - "
+                           + ("ranked first for its higher resolution." if res(v) > res(nxt)
+                              else "let your ears decide."))
             elif by_dyn:
                 out.append(f"Most dynamic master: {fmt(v['plr_mean'])} dB between peaks and loudness, "
                            f"{fmt(abs(nxt['delta']))} dB more than #{nxt['rank']}.")
@@ -356,6 +368,13 @@ def reasons(v, ranked):
             out.append(f"Same master as #{ref['rank']}, evenly {fmt(abs(v['offset']), 2)} dB "
                        f"{'louder' if v['offset'] < 0 else 'quieter'} on every track, {tail} "
                        "- not a different mastering.")
+    elif abs(v["delta"]) < 0.05:
+        out.append(f"As {'dynamic' if by_dyn else 'loud'} as #{best['rank']}"
+                   + (", in a lower resolution." if res(best) > res(v) else "."))
+    elif v["delta"] >= 0.05:
+        # ahead of #1 by a little, but behind it: practically tied, and #1 has the higher resolution
+        out.append(f"{fmt(v['delta'], 2)} dB {'more dynamic' if by_dyn else 'quieter'} than #{best['rank']} - "
+                   f"practically tied, and #{best['rank']} has the higher resolution.")
     else:
         if by_dyn:
             out.append(f"{fmt(abs(v['delta']))} dB less dynamic than #{best['rank']}"
@@ -397,9 +416,10 @@ def verdict(ranked):
                 None: f"They are equal in resolution and content - {name(best)} is as good as any."}[why]
         return f"All {len(ranked)} editions use the same master. {pick}"
     nxt = others[0]
-    if abs(nxt["delta"]) < 0.5:
+    if abs(nxt["delta"]) < core.TIED:
         return (f"{name(best)} and #{nxt['rank']} are practically tied "
-                f"({fmt(abs(nxt['delta']), 2)} dB apart). Let your ears decide.")
+                f"({fmt(abs(nxt['delta']), 2)} dB apart). "
+                + ("The higher resolution ranks first." if res(best) > res(nxt) else "Let your ears decide."))
     what = "has the widest dynamics" if best["metric"] == "plr" else "is the quietest master"
     return f"{name(best)} {what}, {fmt(abs(nxt['delta']))} dB ahead of #{nxt['rank']}."
 
@@ -473,9 +493,11 @@ def track_table(ranked, shared):
         for v in ranked:
             t = v["used"].get(k)
             if t:
+                # id, isrc and the edition's own title: what a track from a playlist is found by
                 cells[v["id"]] = {"dynamics": rnd(t["plr"], 1), "loudness": rnd(lufs(t["gain"]), 1),
-                                  "variant": t["variant"]}
-        rows.append({"title": title, "values": cells})
+                                  "variant": t["variant"], "id": t.get("id"), "isrc": t.get("isrc"),
+                                  "title": t["title"]}
+        rows.append({"key": k, "title": title, "values": cells})
     return rows
 
 
@@ -515,9 +537,22 @@ def better_tracks(excluded, members, best, album):
     return sorted(out, key=lambda x: -x["gain"])[:5]
 
 
-def compare(album_jsons, title=None, service="Qobuz"):
+def own_table(v):
+    """The tracks of an edition that stands alone, each with its own values - alternate takes
+    included, which a ranking would leave aside."""
+    rows = []
+    for k, t in v["tracks"].items():
+        if t["gain"] is not None:
+            rows.append({"key": k, "title": t["title"], "values": {v["id"]: {
+                "dynamics": rnd(t["plr"], 1), "loudness": rnd(lufs(t["gain"]), 1), "variant": t["variant"],
+                "id": t.get("id"), "isrc": t.get("isrc"), "title": t["title"]}}})
+    return rows
+
+
+def compare(album_jsons, title=None, service="Qobuz", artist=None):
     """Full result for the GUI from the album/get answers of all editions. `title` is the album
-    the user picked; releases carrying that name define the album's track list.
+    the user picked; releases carrying that name define the album's track list. `artist` is who
+    it was picked for: the album is a release of theirs, not one of the same name by someone else.
 
     One ranking for all editions of the album - standard, deluxe, anniversary, box set -
     compared on the album's own tracks only, so bonus material does not shift the result."""
@@ -526,7 +561,7 @@ def compare(album_jsons, title=None, service="Qobuz"):
     if not versions:
         return {"groups": [], "excluded": [], "found": 0, "ranked": 0, "album": None, "notes": [],
                 "partials": []}
-    anchor = classify(versions, album_key(title) if title else None)
+    anchor = classify(versions, album_key(title) if title else None, artist)
     album = dict(anchor["tracks"])
     assembled = []
     for v in versions:
@@ -591,6 +626,9 @@ def compare(album_jsons, title=None, service="Qobuz"):
             "ranked": [export(v) for v in ranked],
             "unranked": [export(v) for v in unranked],
             "tracks": track_table(ranked, shared),
+            # an only edition has nothing to be ranked against; its own values are still wanted
+            # where a single track is looked at (playlists)
+            "single": own_table(unranked[0]) if not ranked and len(unranked) == 1 else [],
         })
     return {
         "album": {"title": anchor["title"], "artist": anchor["artist"], "cover": anchor["cover"],
