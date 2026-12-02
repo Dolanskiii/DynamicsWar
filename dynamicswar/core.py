@@ -27,6 +27,7 @@ MAX_VERSIONS = 30
 # leveling, mode "Track") Roon shows the Qobuz value + 4 dB. Confirmed by three measurements.
 ROON_OFFSET = 4.0
 SAME_MASTER_PLR = 0.6   # dB: how far the dynamics of a track may differ within "the same master"
+TIED = 0.5              # dB: closer than this two masters count as practically tied
 
 BUNDLE_RE = re.compile(r'<script[^>]+src="(/resources/[^"]+/bundle\.js)"')
 APP_ID_RES = (
@@ -277,6 +278,16 @@ def describe(album_json):
 
 # ------------------------------------------------------------- evaluation
 
+def by_length(values, lengths):
+    """Mean of the values, each weighted by the length of its track. Without a length for
+    every track there is nothing to weight by: then the plain mean."""
+    if not values:
+        return None
+    if all(isinstance(d, (int, float)) and d > 0 for d in lengths):
+        return sum(x * d for x, d in zip(values, lengths)) / sum(lengths)
+    return statistics.fmean(values)
+
+
 def analyse(versions, only_track=None, keep_all=False):
     """Rates each version relative to the median of the others - per track, then averaged.
     That keeps versions with different track lists (deluxe, expanded) comparable.
@@ -324,8 +335,12 @@ def analyse(versions, only_track=None, keep_all=False):
         v["metric"] = metric
         v["score"] = statistics.fmean(tr[k][metric] - med[k] for k in keys) if comparable else None
         v["gain_mean"] = statistics.fmean(tr[k]["gain"] for k in keys) if keys else None
-        plrs = [tr[k]["plr"] for k in keys if tr[k]["plr"] is not None]
-        v["plr_mean"] = statistics.fmean(plrs) if plrs else None
+        # The value shown for an edition weights every track by its length. A plain mean lets a
+        # few seconds of intro count like a whole song: the 13-second opener of "Meteora"
+        # (15.7 dB) lifted the album from 6.4 to 7.1 dB. The ranking above is not touched by
+        # this - the score compares track by track.
+        rated = [tr[k] for k in keys if tr[k]["plr"] is not None]
+        v["plr_mean"] = by_length([t["plr"] for t in rated], [t["duration"] for t in rated])
         peaks = [tr[k]["peak"] for k in keys if tr[k]["peak"] is not None]
         v["peak_max"] = max(peaks) if peaks else None
         # report only when other versions have the regular take in this place
@@ -339,9 +354,25 @@ def analyse(versions, only_track=None, keep_all=False):
                               and abs(tr[k]["duration"] - med_dur[k]) > 15)
         v["same_as"], v["offset"] = None, 0.0
 
-    ranked = sorted((v for v in versions if v["score"] is not None),
-                    key=lambda v: (-round(v["score"], 1), -v["bits"], -v["rate"],
-                                   v.get("foreign", False), -v.get("total", 0)))
+    # Masters practically tied with the most dynamic one are told apart by their resolution, not
+    # by tenths of a dB: "When We All Fall Asleep" in 16/44.1 stood before the 24/44.1 edition
+    # for 0.15 dB. Everything less than TIED below the best score shares first place; there the
+    # higher resolution comes first, then the more dynamic master. Further down the order stays
+    # by dynamics - a list that says "1.7 dB less" before "1.2 dB less" explains nothing.
+    # A re-recording is another performance, and resolution says nothing between two
+    # performances: "1989 (Taylor's Version)" in 24/48 does not pass the original in 24/44.1 -
+    # of the two kinds the more dynamic one leads.
+    scored = sorted((v for v in versions if v["score"] is not None), key=lambda v: -v["score"])
+    kinds = []
+    for v in scored:
+        v["band"] = 1 if scored[0]["score"] - v["score"] < TIED else 2
+        if v["band"] == 1 and bool(v.get("rerecorded")) not in kinds:
+            kinds.append(bool(v.get("rerecorded")))                      # the kind met first is the more dynamic
+    plain = lambda v: (-round(v["score"], 1), -v["bits"], -v["rate"], v.get("foreign", False), -v.get("total", 0))
+    ranked = (sorted((v for v in scored if v["band"] == 1),
+                     key=lambda v: (kinds.index(bool(v.get("rerecorded"))), -v["bits"], -v["rate"],
+                                    -round(v["score"], 1), v.get("foreign", False), -v.get("total", 0)))
+              + sorted((v for v in scored if v["band"] == 2), key=plain))
     rest = [v for v in versions if v["score"] is None]
     for i, v in enumerate(ranked, 1):
         v["rank"] = i

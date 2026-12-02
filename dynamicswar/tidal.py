@@ -83,6 +83,13 @@ def covers(cover):
     return {"large": f"{path}/640x640.jpg", "small": f"{path}/320x320.jpg", "thumbnail": f"{path}/160x160.jpg"}
 
 
+def playable(item):
+    """Whether Tidal lets the album or track be streamed: False when it says no, True when it
+    says yes, None when it says nothing about it."""
+    flags = [item.get(k) for k in ("streamReady", "allowStreaming") if item.get(k) is not None]
+    return all(flags) if flags else None
+
+
 class TrackStore:
     """Loudness and format of every track read so far, kept between sessions, plus the time
     until which Tidal is left alone after it turned a loudness call down (path=None: memory)."""
@@ -424,7 +431,9 @@ class TidalClient(Traffic):
                 "label": None, "copyright": a.get("copyright"),
                 "release_type": str(a.get("type") or "").lower() or None,
                 "tracks_count": a.get("numberOfTracks"), "media_count": a.get("numberOfVolumes"),
-                "upc": a.get("upc"), "url": self.album_url(a.get("id")), "service": self.NAME}
+                "upc": a.get("upc"), "url": self.album_url(a.get("id")), "service": self.NAME,
+                # for the reports only (see server._report); None where Tidal does not say
+                "streamable": playable(a), "parental_warning": a.get("explicit")}
 
     def _remember(self, albums):
         """Search and artist lists describe an album as completely as the album call itself."""
@@ -469,7 +478,8 @@ class TidalClient(Traffic):
                 "audio_info": {"replaygain_track_gain": None, "replaygain_track_peak": t.get("peak")},
                 # kept for the reports: what Tidal says beyond the two values the comparison reads
                 "tidal": {"listed_peak": t.get("peak"), "listed_gain": t.get("replayGain"),
-                          "playable": t.get("streamReady") is not False and t.get("allowStreaming") is not False}})
+                          "playable": t.get("streamReady") is not False and t.get("allowStreaming") is not False},
+                "streamable": playable(t), "parental_warning": t.get("explicit")})
         data["tracks"] = {"total": len(items), "items": items}
         data["tracks_count"] = data.get("tracks_count") or len(items)
         with self._cache_lock:

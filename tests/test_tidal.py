@@ -43,7 +43,8 @@ class FakeTidal:
             return {"id": one, "title": title, "version": None, "type": kind, "artist": artist, "artists": [artist],
                     "numberOfTracks": count, "numberOfVolumes": 1, "releaseDate": f"{year}-03-04",
                     "streamStartDate": "2015-01-01T00:00:00.000+0000", "copyright": f"(P) {year} Label",
-                    "cover": cover, "upc": str(one), "mediaMetadata": {"tags": list(tags)}}
+                    "cover": cover, "upc": str(one), "mediaMetadata": {"tags": list(tags)},
+                    "explicit": one == 200, "streamReady": True, "allowStreaming": one != 400}
 
         self.albums = {
             100: release(100, "Tide Tables", 1991),
@@ -450,8 +451,9 @@ class TidalServerTests(unittest.TestCase):
 
     def test_status_names_the_service(self):
         status = self.call("/api/status")[1]
-        self.assertEqual(status["service"], {"name": "tidal", "label": "Tidal", "library": True,
+        self.assertEqual(status["service"], {"name": "tidal", "label": "Tidal", "library": True, "playlists": False,
                                              "loudness_rate": None})        # switched off in setUp
+        self.assertEqual(self.call("/api/playlists")[1], {"available": False, "playlists": []})   # Qobuz only so far
         self.assertTrue(status["connected"])
 
     def test_search_compare_report_and_timeline(self):
@@ -472,6 +474,11 @@ class TidalServerTests(unittest.TestCase):
         self.assertEqual(report["requests"]["tracks/{id}/playbackinfo"], 24)     # 3 editions x 8 album tracks
         self.assertEqual(report["service_notes"]["loudness_calls"], 24)
         self.assertEqual(report["albums"][0]["tracks"]["items"][0]["tidal"]["bits"], 16)
+        # what Tidal says about playing and explicit content is written down, in the common form
+        said = {a["id"]: (a["streamable"], a["parental_warning"]) for a in report["albums"]}
+        self.assertEqual((said["100"], said["200"], said["400"]), ((True, False), (True, True), (False, False)))
+        self.assertEqual({(t["streamable"], t["parental_warning"]) for a in report["albums"] for t in a["tracks"]["items"]},
+                         {(True, None)})
         self.assertIn("measure", result["timing"])
         # the timeline keeps the services apart
         albums = self.call("/api/timeline")[1]["albums"]

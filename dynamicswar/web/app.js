@@ -35,7 +35,8 @@
     rank: "Rank. Ordered by dynamics. Editions with the same master are ordered by resolution, then by number of tracks.",
     get format() { return `Bit depth / sampling rate in kHz, as delivered by ${svc()}. 16/44.1 is CD quality, everything above is hi-res.\n` +
       "A higher format is not a better master: it only decides between editions of the same master."; },
-    dynamics: "Distance between peak level and average loudness, averaged over the compared tracks. " +
+    dynamics: "Distance between peak level and average loudness, averaged over the compared tracks - " +
+      "weighted by their length, so a short intro does not count like a whole song. " +
       "Higher = more dynamic, less compressed.\nNot the DR value of the Dynamic Range Database: that one is measured from the audio.",
     steps: "Steps: 1 below 6 dB \u00b7 2 from 6 \u00b7 3 from 7 \u00b7 4 from 8.5 \u00b7 5 from 10 \u00b7 6 from 13 dB.",
     loudness: "Average loudness of the compared tracks in LUFS. Closer to 0 = louder master: " +
@@ -96,6 +97,7 @@
   function setNav(name) {
     document.getElementById("nav-compare").classList.toggle("on", name === "compare");
     document.getElementById("nav-library").classList.toggle("on", name === "library");
+    document.getElementById("nav-playlists").classList.toggle("on", name === "playlists");
     document.getElementById("nav-timeline").classList.toggle("on", name === "timeline");
     document.getElementById("nav-settings").classList.toggle("on", name === "settings");
   }
@@ -192,6 +194,7 @@
   document.getElementById("home").addEventListener("click", () => { input.value = ""; showHome(); input.focus(); });
   document.getElementById("nav-compare").addEventListener("click", () => (state.groups ? showResults() : showHome()));
   document.getElementById("nav-library").addEventListener("click", () => showLibrary());
+  document.getElementById("nav-playlists").addEventListener("click", () => showPlaylists());
   document.getElementById("nav-timeline").addEventListener("click", () => showTimeline());
 
   async function runSearch(raw) {
@@ -257,6 +260,9 @@
   function backButton() {
     if (state.from === "library") {
       return h("button", { class: "back", type: "button", onclick: () => showLibrary() }, "← Back to library");
+    }
+    if (state.from === "playlists") {
+      return h("button", { class: "back", type: "button", onclick: () => showPlaylists() }, "← Back to playlists");
     }
     if (state.from === "timeline") {
       return h("button", { class: "back", type: "button", onclick: () => showTimeline() }, "← Back to timeline");
@@ -588,7 +594,7 @@
   function recheckButton(rows, paused) {
     const n = Math.min(rows.length, lib.data.limit);
     const all = n === rows.length;
-    return h("button", { class: "ghost sm recheck", type: "button", disabled: !!lib.job || paused > 0,
+    return h("button", { class: "ghost sm recheck", type: "button", disabled: !!lib.job || paused > 0 || !!pl.job,
       "data-tip": `Checks ${all ? "these albums" : `the ${n} albums with the oldest result`} again - one run, ${perCheck(n)}. ` +
         "The current results stay until the new ones are in.",
       onclick: () => recheck(rows) }, all ? `Check ${n === 1 ? "it" : `all ${n}`} again` : `Check the ${n} oldest again`);
@@ -610,6 +616,7 @@
   function resultRow(a) {
     const c = a.check;
     const mine = c.mine || a;
+    const paused = Math.max(0, Math.ceil((lib.pausedUntil - Date.now()) / 60000));
     const open = (v) => (v && v.url ? h("button", { class: "open", type: "button",
       onclick: () => api("/api/open", { url: v.url }).catch(() => {}) }, `Open in ${svc()} ↗`) : null);
     let middle;
@@ -653,7 +660,7 @@
       cover(a.cover, a.title), albumCell(a), edCell(mine), dynCell(c.mine), middle,
       h("div", { class: "acts" },
         h("button", { class: "ghost sm", type: "button", "data-tip": LIB_TIP.compare, onclick: () => openCompare(a) }, "Compare"),
-        h("button", { class: "ghost sm", type: "button", disabled: !!lib.job, "data-tip": LIB_TIP.again,
+        h("button", { class: "ghost sm", type: "button", disabled: !!lib.job || paused > 0 || !!pl.job, "data-tip": LIB_TIP.again,
           onclick: () => checkAgain(a) }, "Check again")),
       second,
       h("div", { class: "why" }, h("p", { class: busy ? "busy" : "", "data-tip": !busy && c.when ? `Checked ${c.when}` : null }, info)));
@@ -688,8 +695,13 @@
   }
 
   // mark: "hot" (tinted tile, label and number in the contrast colour) or "lit" (label and number only)
-  function tile(label, value, sub, mark) {
-    return h("div", { class: "tile" + (mark ? " " + mark : "") }, h("small", {}, label), h("b", {}, String(value)), h("em", {}, sub));
+  // act: where a click on the tile leads - then the tile is a button and reacts like one;
+  // on: what it leads to is open (a second click closes it)
+  function tile(label, value, sub, mark, act, on, tip) {
+    const cls = "tile" + (mark ? " " + mark : "");
+    const kids = [h("small", {}, label), h("b", {}, String(value)), h("em", {}, sub)];
+    return act ? h("button", { class: cls + " go" + (on ? " on" : ""), type: "button", "data-tip": tip || null, onclick: act }, kids)
+      : h("div", { class: cls }, kids);
   }
 
   function drawLibrary(top) {
@@ -713,11 +725,21 @@
       main.replaceChildren(...nodes);
       return;
     }
+    const jump = (id, n) => (n ? () => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const fold = el.querySelector("details");
+      if (fold) fold.open = true;
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    } : null);
+    const where = "Click to jump to these albums.";
     nodes.push(h("div", { class: "tiles" },
       tile("Albums in your library", d.albums.length, `${svc()} favourites`),
-      tile("Better master available", by.master.length, `At least ${d.min_gain} dB more dynamic`, by.master.length > 0 && "hot"),
-      tile("Higher resolution available", by.resolution.length, "Same master, more bits or kHz", by.resolution.length > 0 && "lit"),
-      tile("Already the best edition", by.best.length, "Nothing to do")));
+      tile("Better master available", by.master.length, `At least ${d.min_gain} dB more dynamic`, by.master.length > 0 && "hot",
+        jump("lib-master", by.master.length), false, where),
+      tile("Higher resolution available", by.resolution.length, "Same master, more bits or kHz", by.resolution.length > 0 && "lit",
+        jump("lib-resolution", by.resolution.length), false, where),
+      tile("Already the best edition", by.best.length, "Nothing to do", null, jump("lib-best", by.best.length), false, where)));
     nodes.push(h("div", { class: "callout limit" }, h("b", {}, `Up to ${d.limit} albums per run. `),
       d.lazy
         ? `For every album ${svc()} is asked for the loudness of each album track on every edition: one request per track, ` +
@@ -731,6 +753,7 @@
       nodes.push(h("div", { class: "callout warn" }, h("b", {}, "Paused. "),
         `${svc()} ${d.lazy ? "turned a request down" : "slowed requests down"}. Library checks are possible again in about ${paused} minute${paused === 1 ? "" : "s"}.`));
     }
+    if (pl.job) nodes.push(h("div", { class: "callout" }, "A playlist check is running. Library checks can start when it has finished."));
     if (lib.message) nodes.push(h("div", { class: "callout" + (lib.message.error ? " warn" : "") }, lib.message.text));
     if (lib.job) {
       const j = lib.job;
@@ -741,7 +764,7 @@
         h("div", { class: "bar" }, h("i", { id: "run-bar" }))));
     }
 
-    const section = (title, hint, rows, kind) => h("section", { class: "group" },
+    const section = (title, hint, rows, kind) => h("section", { class: "group", id: `lib-${kind}` },
       h("header", {}, h("h2", {}, title), h("span", {}, hint), recheckButton(rows, paused)),
       h("div", { class: "table" }, resultHead(kind), rows.map(resultRow)));
     if (by.master.length) {
@@ -788,21 +811,21 @@
             h("button", { class: "ghost sm", type: "button", disabled: full || !!lib.job, onclick: next },
               `Select the next ${Math.min(d.limit - n, match.length) || d.limit}`),
             h("button", { class: "ghost sm", type: "button", disabled: !n, onclick: () => { lib.sel.clear(); drawLibrary(); } }, "Clear selection"),
-            h("button", { class: "primary sm", type: "button", disabled: !n || !!lib.job || paused > 0, onclick: runCheck },
+            h("button", { class: "primary sm", type: "button", disabled: !n || !!lib.job || paused > 0 || !!pl.job, onclick: runCheck },
               n ? `Check ${n} album${n === 1 ? "" : "s"}` : "Check albums")))));
     }
 
-    const folded = (title, rows) => {
+    const folded = (title, rows, id) => {
       const open = title in lib.open ? lib.open[title] : rows.length <= 6;    // stays as the user left it
       const box = h("details", { open },
         h("summary", {}, `${title} (${rows.length})`),
         h("div", { class: "groupbar" }, recheckButton(rows, paused)),
         h("div", { class: "table" }, rows.map(resultRow)));
       box.addEventListener("toggle", () => { lib.open[title] = box.open; });
-      return h("section", { class: "group" }, box);
+      return h("section", { class: "group", id }, box);
     };
-    if (by.best.length) nodes.push(folded("Already the best edition", by.best));
-    if (by.other.length) nodes.push(folded("Not comparable", by.other));
+    if (by.best.length) nodes.push(folded("Already the best edition", by.best, "lib-best"));
+    if (by.other.length) nodes.push(folded("Not comparable", by.other, "lib-other"));
     nodes.push(h("div", { class: "foot" },
       h("p", {}, `The library shows the albums you marked as favourites on ${svc()}. A check is the same comparison as ` +
         "in the search: every edition of the album is ranked on the album's own tracks, then your edition is set " +
@@ -878,6 +901,453 @@
     if (state.screen === "library") drawLibrary();
   }
 
+  // ---------------------------------------------------------- playlists
+
+  const PL_TIP = {
+    mine: "The edition this track of the playlist is taken from.",
+    bestOn: "The best edition of the track's album: the most dynamic master, in its highest resolution.",
+    upgrade: "The same master as in your playlist, in a higher resolution.",
+    gain: "How much more dynamic this track is on the best edition than on the one in your playlist.\n" +
+      "Below 1 dB two masters count as practically the same and are not reported.",
+    dynamics: "Dynamics of this one track (distance between peak level and loudness), not of the whole album.",
+    compare: "Opens the comparison of the track's album with all its editions.",
+    again: "Compares the album of this track again.",
+  };
+  // filter / found: a result picked in the tiles, and every track with it over all playlists
+  const pl = { data: null, open: null, detail: null, all: null, job: null, message: null, pausedUntil: 0, folds: {},
+    filter: null, found: null };
+  const FOUND = { master: "Better master available", resolution: "Same master in higher resolution",
+    best: "Already the best edition", other: "Not comparable" };
+  const many = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  async function showPlaylists(refresh) {
+    const seq = ++state.seq;
+    setNav("playlists");
+    state.from = null;
+    if (!pl.data || refresh) {
+      show(notice(`Reading your ${svc()} playlists …`));
+      try {
+        const data = await api("/api/playlists" + (refresh ? "?refresh=1" : ""));
+        if (seq !== state.seq) return;
+        pl.data = data;
+        pl.pausedUntil = Date.now() + (data.paused || 0) * 1000;
+        if (pl.open && !data.playlists.some((p) => p.id === pl.open)) { pl.open = null; pl.detail = null; }
+      } catch (e) {
+        if (seq !== state.seq) return;
+        if (e.status === 401) needLogin(() => showPlaylists(refresh));
+        return show(notice(e.message, "error"));
+      }
+    }
+    drawPlaylists(true);
+    if (pl.data.run && !pl.job) {
+      if (!pl.open) openPlaylist(pl.data.run_playlist);
+      followPlaylistRun(pl.data.run, pl.data.run_playlist);
+    }
+  }
+
+  // Reads one playlist with the result of each track. quiet: keep what is shown until the answer is in.
+  async function loadPlaylist(id, refresh, quiet) {
+    if (!quiet) { pl.open = id; pl.detail = null; pl.message = null; if (state.screen === "playlists") drawPlaylists(); }
+    try {
+      const d = await api(`/api/playlist?id=${encodeURIComponent(id)}` + (refresh ? "&refresh=1" : ""));
+      if (pl.open !== id) return null;
+      pl.detail = d;
+      pl.pausedUntil = Date.now() + (d.paused || 0) * 1000;
+      const at = pl.data.playlists.findIndex((p) => p.id === id);
+      if (at >= 0) pl.data.playlists[at] = d.playlist;
+    } catch (e) {
+      if (pl.open !== id) return null;
+      if (e.status === 401) needLogin(() => showPlaylists());
+      pl.message = { text: e.message, error: true };
+    }
+    if (state.screen === "playlists") drawPlaylists();
+    return pl.detail;
+  }
+
+  function openPlaylist(id) {
+    const listed = !!pl.filter;                 // leaving the list over all playlists
+    pl.filter = null;
+    pl.found = null;
+    if (pl.open === id && pl.detail) {
+      if (listed) drawPlaylists();
+      return null;
+    }
+    return loadPlaylist(id);
+  }
+
+  // A click on a tile: every track with that result, whatever playlist it is in. The tiles count
+  // over all playlists, the list below them shows one - this is where the numbers come from.
+  async function showFound(kind) {
+    if (pl.filter === kind) {
+      pl.filter = null;
+      pl.found = null;
+      return drawPlaylists();
+    }
+    pl.filter = kind;
+    pl.found = null;
+    pl.message = null;
+    drawPlaylists();
+    await loadFound();
+    const el = document.getElementById("pl-found");
+    if (el && state.screen === "playlists") el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function loadFound() {
+    const kind = pl.filter;
+    if (!kind) return;
+    try {
+      const d = await api(`/api/playlists/found?kind=${kind}`);
+      if (pl.filter !== kind) return;
+      pl.found = d;
+    } catch (e) {
+      if (pl.filter !== kind) return;
+      if (e.status === 401) needLogin(() => showPlaylists());
+      pl.message = { text: e.message, error: true };
+    }
+    if (state.screen === "playlists") drawPlaylists();
+  }
+
+  // ids: these albums again; without ids the next albums that are not compared yet
+  async function startPlaylistRun(id, ids) {
+    if (pl.job) return;
+    pl.message = null;
+    try {
+      const { job } = await api("/api/playlists/check", ids ? { id, ids } : { id });
+      if (pl.open !== id && !pl.filter) loadPlaylist(id);
+      followPlaylistRun(job, id, ids);
+    } catch (e) {
+      if (e.status === 401) return needLogin(() => showPlaylists());
+      pl.message = { text: e.message, error: true };
+      if (pl.open !== id && !pl.filter) pl.open = id;
+      if (state.screen === "playlists") drawPlaylists();
+    }
+  }
+
+  async function followPlaylistRun(job, id, ids) {
+    pl.job = { id: job, playlist: id, done: 0, total: 0, current: "", ids: new Set(ids || []) };
+    if (state.screen === "playlists") drawPlaylists();
+    let seen = 0;
+    for (;;) {
+      await sleep(500);
+      let j;
+      try {
+        j = await api("/api/job/" + job);
+      } catch (e) {
+        pl.job = null;
+        pl.message = { text: e.message, error: true };
+        break;
+      }
+      const grew = j.results.length > seen;
+      seen = j.results.length;
+      if (j.state === "running") {
+        const moved = pl.job.current !== j.current;
+        Object.assign(pl.job, { done: j.done, total: j.total, current: j.current, stage: j.stage });
+        if (grew && pl.filter) await loadFound();
+        else if (grew && pl.open === id) await loadPlaylist(id, false, true);    // an album is in: its tracks get their result
+        else if (moved && state.screen === "playlists") drawPlaylists();
+        else paintPlaylistRun();
+        continue;
+      }
+      pl.job = null;
+      const failed = j.results.filter((r) => r.check.failed).length;
+      if (j.state === "error") {
+        pl.message = { text: j.error.message, error: true };
+        if (j.error.status === 401) needLogin(() => showPlaylists());
+      } else if (j.state === "stopped") {
+        pl.message = { text: j.message, error: true };
+        pl.pausedUntil = Date.now() + pl.data.cooldown_minutes * 60000;
+      } else {
+        // one comparison answers for every edition of an album that is in the playlist
+        const asked = j.results.filter((r) => r.check.requests && !r.check.failed).length;
+        const text = asked < j.done - failed
+          ? `Checked ${many(j.done, "album")} with ${many(asked, "comparison")}: the others are editions of albums that were compared in this run.`
+          : `Checked ${many(j.done, "album")}.`;
+        pl.message = { text: (j.message || text) +
+          (failed ? ` ${failed} could not be compared - see “Not comparable”.` : "") };
+      }
+      refreshStatus();
+      break;
+    }
+    try {
+      pl.data = await api("/api/playlists");      // the counts of every playlist the run touched
+    } catch (e) { /* the list as it was */ }
+    if (pl.filter) await loadFound();
+    else if (pl.open === id) await loadPlaylist(id, false, true);
+    else if (state.screen === "playlists") drawPlaylists();
+  }
+
+  function paintPlaylistRun() {
+    const j = pl.job;
+    const text = document.getElementById("run-text");
+    const bar = document.getElementById("run-bar");
+    if (!j || !text || !bar || state.screen !== "playlists") return;
+    text.textContent = runText(j);
+    bar.style.width = j.total ? `${Math.round(100 * j.done / j.total)}%` : "0%";
+  }
+
+  function mosaic(p) {
+    const urls = p.covers || [];
+    const four = urls.length >= 4 ? urls.slice(0, 4) : urls.length ? [0, 1, 2, 3].map((i) => urls[i % urls.length]) : [];
+    return h("div", { class: "mosaic" }, four.map((u) => {
+      const img = h("img", { src: u, alt: "", loading: "lazy" });
+      img.addEventListener("error", () => { img.style.visibility = "hidden"; });
+      return img;
+    }));
+  }
+
+  // What a playlist's line says about its state, and the step its button offers.
+  function playlistStatus(p, limit) {
+    if (!p.read) return { text: "Not opened yet", found: [], button: "Open", act: () => openPlaylist(p.id) };
+    const s = p.summary;
+    const todo = p.todo_albums;
+    const found = [s.master ? many(s.master, "better master") : null,
+      s.resolution ? `${s.resolution} in higher resolution` : null].filter(Boolean);
+    const check = () => startPlaylistRun(p.id);
+    if (!p.albums) return { text: "No tracks with an album", found: [], button: "Open", act: () => openPlaylist(p.id) };
+    if (todo >= p.albums) {
+      return { text: "Not checked yet \u00b7 " + (todo <= limit ? `1 run, up to ${todo * 30} requests` : `${Math.ceil(todo / limit)} runs of ${limit} albums`),
+        found: [], button: todo <= limit ? "Check playlist" : `Check the first ${limit}`, act: check, run: true };
+    }
+    if (todo > 0) {
+      return { text: `${p.albums - todo} of ${p.albums} albums checked`, found, suffix: " so far",
+        button: `Check the next ${Math.min(todo, limit)}`, act: check, run: true };
+    }
+    return { text: found.length ? "" : "Nothing better found", found, button: "Open", act: () => openPlaylist(p.id) };
+  }
+
+  function playlistRow(p, limit, paused) {
+    const st = playlistStatus(p, limit);
+    const on = pl.open === p.id && !pl.filter;
+    const running = pl.job && pl.job.playlist === p.id;
+    const words = st.text ? [st.text] : [];          // what was found stands out from the rest of the line
+    for (const f of st.found) words.push(words.length ? " \u00b7 " : "", h("span", { class: "found" }, f));
+    if (st.suffix && st.found.length) words.push(st.suffix);
+    const label = running ? "Checking …" : on && !st.run ? "Shown below" : st.button;
+    const button = h("button", { class: "ghost sm", type: "button",
+      disabled: running || (on && !st.run) || (st.run && (!!pl.job || paused > 0 || !!lib.job)),
+      onclick: (e) => { e.stopPropagation(); st.act(); } }, label);
+    return h("div", { class: "row pl" + (on ? " on" : ""), onclick: () => openPlaylist(p.id) },
+      mosaic(p),
+      h("div", { class: "name" }, h("div", { class: "line" }, h("b", { title: p.name }, p.name)),
+        h("div", { class: "sub" }, [p.updated ? `Updated ${age(p.updated).trim()}` : null, p.owner || null].filter(Boolean).join(" · "))),
+      h("span", { class: "count" }, p.read ? `${many(p.tracks, "track")} · ${many(p.albums, "album")}` : many(p.tracks, "track")),
+      h("span", { class: "status" }, words),
+      h("div", { class: "acts" }, button));
+  }
+
+  function trackCell(t) {
+    return h("div", { class: "name" }, h("div", { class: "line" }, h("b", { title: t.title }, t.title)),
+      h("div", { class: "sub" }, t.artist));
+  }
+
+  function openTrackCompare(t) {
+    const a = t.album;
+    const q = (t.check && t.check.query) || { title: a.title, artist: a.artist, artist_id: a.artist_id, ids: [a.id] };
+    startCompare({ title: q.title, artist: q.artist || a.artist, artist_id: q.artist_id, ids: q.ids, cover: a.cover }, "playlists");
+  }
+
+  function trackRow(t, paused, playlist = pl.open) {
+    const c = t.check;
+    const a = t.album;
+    const mine = c.mine || a;
+    const open = (v) => (v && v.url ? h("button", { class: "open", type: "button",
+      onclick: () => api("/api/open", { url: v.url }).catch(() => {}) }, `Open in ${svc()} ↗`) : null);
+    const paired = c.kind === "master" || c.kind === "resolution";
+    let middle;
+    if (paired) {
+      middle = [h("span", { class: "arrow" }, "→"), edCell(c.best, open(c.best)), dynCell(c.best, c.kind === "master"),
+        c.kind === "master"
+          ? h("span", { class: "gain", "data-tip": PL_TIP.gain }, `+${num(c.gain)} dB`)
+          : h("span", { class: "gain muted", "data-tip": TIP.same },
+            c.same_master ? "Same master" : `Practically the same (${c.gain > 0 ? "+" : ""}${num(c.gain)} dB)`)];
+    } else {
+      const text = c.kind === "other" ? (c.failed ? `Could not be compared: ${c.reason}` : c.reason)
+        : c.only ? `Only edition on ${svc()}`
+        : c.equal ? `As good as the best of ${c.editions} editions`
+        : `Best of ${c.editions} editions on ${svc()}`;
+      middle = [h("span", { class: "arrow" }), h("div", { class: "same" }, text)];
+    }
+    const busy = !!pl.job && a && pl.job.ids.has(a.id);
+    const where = { library: "Album checked in your library", playlist: "Album checked", search: "Album compared", report: "Album compared" }[c.origin] || "Album compared";
+    const info = busy ? "Queued for another check"
+      : c.when ? [`${where} ${age(c.when)}`, c.origin === "playlist" && c.requests ? `${c.requests} requests` : null].filter(Boolean).join(" · ") : "";
+    return h("div", { class: "row lib" + (c.kind === "master" ? " up" : "") + (paired ? "" : " wide") },
+      cover(a && a.cover, a ? a.title : t.title), trackCell(t), a ? edCell(mine) : h("div", { class: "ed" }), dynCell(c.mine), middle,
+      a ? h("div", { class: "acts" },
+        h("button", { class: "ghost sm", type: "button", "data-tip": PL_TIP.compare, onclick: () => openTrackCompare(t) }, "Compare"),
+        h("button", { class: "ghost sm", type: "button", disabled: !!pl.job || paused > 0 || !!lib.job, "data-tip": PL_TIP.again,
+          onclick: () => startPlaylistRun(playlist, [a.id]) }, "Check again")) : h("div", { class: "acts" }),
+      h("div", { class: "why" }, h("p", { class: busy ? "busy" : "", "data-tip": !busy && c.when ? `Compared ${c.when}` : null }, info)));
+  }
+
+  function trackHead(kind) {
+    return h("div", { class: "row lib head" }, h("span"), h("span", {}, "Track"),
+      h("span", { "data-tip": PL_TIP.mine }, "In your playlist"),
+      h("span", { class: "num", "data-tip": PL_TIP.dynamics }, "Dynamics"), h("span"),
+      h("span", { "data-tip": kind === "master" ? PL_TIP.bestOn : PL_TIP.upgrade }, kind === "master" ? `Best on ${svc()}` : "In higher resolution"),
+      h("span", { class: "num", "data-tip": PL_TIP.dynamics }, "Dynamics"),
+      h("span", { class: "num", "data-tip": kind === "master" ? PL_TIP.gain : null }, kind === "master" ? "Gain" : ""),
+      h("span"));
+  }
+
+  function pendingRow(t) {
+    const a = t.album;
+    const j = pl.job && pl.job.playlist === pl.open ? pl.job : null;
+    return h("div", { class: "row pick still" }, h("span"), cover(a.cover, a.title), trackCell(t), edCell(a),
+      h("span", { class: "state" }, j && j.current === a.label ? "Checking …" : "Not checked yet"));
+  }
+
+  function openedPlaylist(paused) {
+    const d = pl.detail;
+    const p = pl.data.playlists.find((x) => x.id === pl.open);
+    const head = (extra) => h("header", {}, h("h2", {}, h("em", {}, "Playlist"), p ? p.name : ""), extra);
+    const say = pl.message ? h("div", { class: "callout" + (pl.message.error ? " warn" : "") }, pl.message.text) : null;
+    if (!d) return h("section", { class: "group opened" }, head(), say || notice(`Reading the tracks of the playlist from ${svc()} …`));
+    const by = { master: [], resolution: [], best: [], other: [] };
+    const todo = [];
+    for (const t of d.tracks) (t.check ? by[t.check.kind] || by.other : todo).push(t);
+    by.master.sort((x, y) => (y.check.gain || 0) - (x.check.gain || 0));
+    const limit = d.limit;
+    // albums that have a result, oldest first: what "check again" takes
+    const seen = new Map();
+    for (const t of d.tracks) if (t.check && t.album && t.check.when && !seen.has(t.album.id)) seen.set(t.album.id, t.check.when);
+    const oldest = [...seen.entries()].sort((x, y) => x[1].localeCompare(y[1])).slice(0, limit).map((x) => x[0]);
+    const again = oldest.length ? h("button", { class: "ghost sm recheck", type: "button",
+      disabled: !!pl.job || paused > 0 || !!lib.job,
+      "data-tip": `Compares ${oldest.length === seen.size ? "the albums of this playlist" : `the ${oldest.length} albums with the oldest result`} again - one run, ` +
+        `up to ${oldest.length * 30} requests to ${svc()}. The current results stay until the new ones are in.`,
+      onclick: () => startPlaylistRun(pl.open, oldest) },
+      oldest.length === seen.size ? `Check ${oldest.length === 1 ? "the album" : `all ${oldest.length} albums`} again` : `Check the ${oldest.length} oldest again`) : null;
+    const nodes = [head([h("span", {}, `${many(p.tracks, "track")} · ${many(p.albums, "album")}`), again])];
+    if (say) nodes.push(say);
+    const j = pl.job && pl.job.playlist === pl.open ? pl.job : null;
+    if (j) {
+      nodes.push(h("div", { class: "progress run" },
+        h("div", { class: "line" }, h("p", { id: "run-text" }, runText(j)),
+          h("button", { class: "ghost sm", type: "button", onclick: () => api("/api/playlists/stop", {}).catch(() => {}) }, "Stop")),
+        h("div", { class: "bar" }, h("i", { id: "run-bar" }))));
+    }
+    if (!d.tracks.length) nodes.push(notice("This playlist has no tracks.", "empty"));
+    const part = (title, hint, rows, kind) => [h("h3", {}, title, h("span", {}, hint)),
+      h("div", { class: "table" }, trackHead(kind), rows.map((t) => trackRow(t, paused)))];
+    if (by.master.length) nodes.push(...part("Better master available", `${many(by.master.length, "track")} · biggest gain first`, by.master, "master"));
+    if (by.resolution.length) nodes.push(...part("Same master in higher resolution", many(by.resolution.length, "track"), by.resolution, "resolution"));
+    if (todo.length) {
+      const albums = d.todo.length;
+      const n = Math.min(albums, limit);
+      nodes.push(h("h3", {}, "Not checked yet", h("span", {}, `${many(todo.length, "track")} on ${many(albums, "album")}`)),
+        h("div", { class: "table" },
+          h("div", { class: "row pick head" }, h("span"), h("span"), h("span", {}, "Track"),
+            h("span", { "data-tip": PL_TIP.mine }, "In your playlist"), h("span", {}, "Result")),
+          todo.slice(0, pl.all === pl.open ? todo.length : 12).map(pendingRow),
+          todo.length > 12 && pl.all !== pl.open
+            ? h("button", { class: "more", type: "button", onclick: () => { pl.all = pl.open; drawPlaylists(); } }, `Show all ${todo.length}`) : null,
+          h("div", { class: "runbar" },
+            h("div", { class: "count" }, h("b", {}, `${many(albums, "album")} to check`),
+              h("span", {}, albums > limit ? `${limit} per run - ${Math.ceil(albums / limit)} runs.` : "")),
+            h("span", { class: "est" }, `up to ${n * 30} requests to ${svc()}`),
+            h("button", { class: "primary sm", type: "button", disabled: !!pl.job || paused > 0 || !!lib.job,
+              onclick: () => startPlaylistRun(pl.open) }, albums > limit ? `Check the next ${n} albums` : `Check ${many(n, "album")}`))));
+    }
+    const folded = (title, rows) => {
+      const key = `${pl.open}|${title}`;
+      const open = key in pl.folds ? pl.folds[key] : rows.length <= 6;
+      const box = h("details", { open }, h("summary", {}, `${title} (${rows.length})`),
+        h("div", { class: "table" }, rows.map((t) => trackRow(t, paused))));
+      box.addEventListener("toggle", () => { pl.folds[key] = box.open; });
+      return h("section", { class: "group" }, box);
+    };
+    if (by.best.length) nodes.push(folded("Already the best edition", by.best));
+    if (by.other.length) nodes.push(folded("Not comparable", by.other));
+    return h("section", { class: "group opened" }, nodes);
+  }
+
+  function foundSection(paused) {
+    const d = pl.found;
+    const kind = pl.filter;
+    const close = h("button", { class: "ghost sm recheck", type: "button",
+      onclick: () => { pl.filter = null; pl.found = null; drawPlaylists(); } }, "Close");
+    const head = (extra) => h("header", {}, h("h2", {}, h("em", {}, "All playlists"), FOUND[kind]), extra, close);
+    const say = pl.message ? h("div", { class: "callout" + (pl.message.error ? " warn" : "") }, pl.message.text) : null;
+    if (!d) return h("section", { class: "group opened", id: "pl-found" }, head(), say || notice("Collecting the tracks \u2026"));
+    const nodes = [head(h("span", {}, `${many(d.tracks, "track")} in ${many(d.groups.length, "playlist")}`))];
+    if (say) nodes.push(say);
+    if (pl.job) {
+      nodes.push(h("div", { class: "progress run" },
+        h("div", { class: "line" }, h("p", { id: "run-text" }, runText(pl.job)),
+          h("button", { class: "ghost sm", type: "button", onclick: () => api("/api/playlists/stop", {}).catch(() => {}) }, "Stop")),
+        h("div", { class: "bar" }, h("i", { id: "run-bar" }))));
+    }
+    if (!d.groups.length) nodes.push(notice("No track has this result any more.", "empty"));
+    for (const g of d.groups) {
+      const rows = kind === "master" ? g.tracks.slice().sort((x, y) => (y.check.gain || 0) - (x.check.gain || 0)) : g.tracks;
+      nodes.push(h("h3", {}, g.playlist.name, h("span", {}, many(rows.length, "track")),
+        h("button", { class: "ghost sm jump", type: "button", onclick: () => openPlaylist(g.playlist.id) }, "Open playlist")),
+      h("div", { class: "table" }, kind === "master" || kind === "resolution" ? trackHead(kind) : null,
+        rows.map((t) => trackRow(t, paused, g.playlist.id))));
+    }
+    return h("section", { class: "group opened", id: "pl-found" }, nodes);
+  }
+
+  function drawPlaylists(top) {
+    const d = pl.data;
+    const y = window.scrollY;
+    const nodes = [];
+    state.screen = "playlists";
+    if (!d.available) {
+      nodes.push(h("div", { class: "pagehead" }, h("h1", {}, "Playlists")),
+        notice(`Playlists are not built for ${svc()} yet. Switch to Qobuz in the settings to check your playlists.`, "empty"));
+      main.replaceChildren(...nodes);
+      return;
+    }
+    const read = d.playlists.filter((p) => p.read);
+    const sum = (k) => read.reduce((n, p) => n + p.summary[k], 0);
+    const done = read.filter((p) => p.albums && !p.todo_albums).length;
+    const paused = Math.max(0, Math.ceil((pl.pausedUntil - Date.now()) / 60000));
+    nodes.push(h("div", { class: "pagehead" }, h("h1", {}, "Playlists"),
+      h("p", {}, `Your ${svc()} playlists. Check the tracks of a playlist for a better master.`),
+      h("div", { class: "right" }, h("span", {}, `${done} of ${many(d.playlists.length, "playlist")} checked`),
+        h("button", { class: "ghost sm", type: "button", disabled: !!pl.job, onclick: () => showPlaylists(true).then(() => pl.open && loadPlaylist(pl.open, true)) }, "Refresh"))));
+    if (!d.playlists.length) {
+      nodes.push(notice(`${svc()} returned no playlists. Create one in ${svc()}, then press Refresh.`, "empty"));
+      main.replaceChildren(...nodes);
+      return;
+    }
+    const go = (kind) => (sum(kind) > 0 ? () => showFound(kind) : null);
+    const where = (kind) => (pl.filter === kind ? "Click to close the list." : "Click to see these tracks, over all playlists.");
+    nodes.push(h("div", { class: "tiles" },
+      tile("Tracks in your playlists", d.playlists.reduce((n, p) => n + (p.tracks || 0), 0), many(d.playlists.length, `${svc()} playlist`)),
+      tile("Better master available", sum("master"), `At least ${d.min_gain} dB more dynamic`, sum("master") > 0 && "hot",
+        go("master"), pl.filter === "master", where("master")),
+      tile("Higher resolution available", sum("resolution"), "Same master, more bits or kHz", sum("resolution") > 0 && "lit",
+        go("resolution"), pl.filter === "resolution", where("resolution")),
+      tile("Already the best edition", sum("best"), "Nothing to do", null, go("best"), pl.filter === "best", where("best"))));
+    nodes.push(h("div", { class: "callout limit" }, h("b", {}, `Checked album by album, up to ${d.limit} albums per run. `),
+      `Every track belongs to an album: that album is compared once (around 30 requests to ${svc()}, at most ${d.rate || 4} per second), then each of its ` +
+      "tracks in the playlist is set against the same track on the best edition. A long playlist takes several runs. An album that was compared before - " +
+      `in the search, your library or another playlist - is not asked for again. If ${svc()} slows a request down, the run stops by itself and ` +
+      `checks pause for ${d.cooldown_minutes} minutes.`));
+    if (paused) {
+      nodes.push(h("div", { class: "callout warn" }, h("b", {}, "Paused. "),
+        `${svc()} slowed requests down. Checks are possible again in about ${paused} minute${paused === 1 ? "" : "s"}.`));
+    }
+    if (lib.job) nodes.push(h("div", { class: "callout" }, "A library check is running. Playlist checks can start when it has finished."));
+    nodes.push(h("section", { class: "group" },
+      h("header", {}, h("h2", {}, "Your playlists"), h("span", {}, many(d.playlists.length, "playlist"))),
+      h("div", { class: "table" },
+        h("div", { class: "row pl head" }, h("span"), h("span", {}, "Playlist"), h("span", {}, "Content"), h("span", {}, "Result"), h("span")),
+        d.playlists.map((p) => playlistRow(p, d.limit, paused)))));
+    if (pl.filter) nodes.push(foundSection(paused));
+    else if (pl.open) nodes.push(openedPlaylist(paused));
+    nodes.push(h("div", { class: "foot" },
+      h("p", {}, `Playlists shows the playlists of your ${svc()} account. A track is compared with the same recording on the other editions of its ` +
+        "album; the value is the track's own dynamics, not the album's. Bonus tracks, live takes and tracks from compilations cannot be " +
+        "compared this way. DynamicsWar only reads your playlists - it never changes them.")));
+    main.replaceChildren(...nodes);
+    paintPlaylistRun();
+    window.scrollTo(0, top ? 0 : y);
+  }
+
   // ----------------------------------------------------------- timeline
 
   const tl = { data: null, artist: null, view: "chart" };
@@ -921,6 +1391,19 @@
     return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
   };
 
+  // The median of every decade, from the first to the last one with an album - what the tiles
+  // under the chart say and what the trend line in it connects. From three albums on.
+  const DECADE_MIN = 3;
+  const decadeOf = (e) => Math.floor(e.year / 10) * 10;
+  function decades(albums) {
+    const out = [];
+    for (let d = Math.min(...albums.map(decadeOf)); d <= Math.max(...albums.map(decadeOf)); d += 10) {
+      const values = albums.filter((e) => decadeOf(e) === d).map((e) => e.best.dynamics);
+      out.push({ start: d, label: `${d}s`, values, median: values.length >= DECADE_MIN ? median(values) : null });
+    }
+    return out;
+  }
+
   function timelineChart(albums, focus) {
     const W = Math.max(760, main.clientWidth - 80 - 34), H = 520;
     const L = 58, R = 30, T = 26, B = 46;
@@ -958,6 +1441,19 @@
     }
     svg.append(s("line", { class: "tl-axis", x1: L, x2: W - R, y1: H - B, y2: H - B }));
 
+    // The trend: the medians of the decades, each at the middle of its decade, connected. A decade
+    // with too few albums interrupts the line. Drawn under the points, so no album is covered.
+    const eras = decades(albums);
+    const trends = [[]];
+    for (const d of eras) {
+      if (d.median !== null) trends[trends.length - 1].push([sx(d.start + 5), sy(d.median)]);
+      else if (trends[trends.length - 1].length) trends.push([]);
+    }
+    const marks = trends.flat();
+    for (const part of trends) {
+      if (part.length > 1) svg.append(s("polyline", { class: "tl-trend", points: part.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") }));
+    }
+    for (const [x, y] of marks) svg.append(s("circle", { class: "tl-trend-dot", cx: x, cy: y, r: 3.5 }));
     for (const p of pts) if (!p.on) svg.append(s("circle", { class: "tl-dot" + (focus ? " other" : ""), cx: p.x, cy: p.y, r: 5 }));
     const line = pts.filter((p) => p.on).sort((a, b) => a.x - b.x);
     if (line.length > 1) svg.append(s("polyline", { class: "tl-line", points: line.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ") }));
@@ -1005,6 +1501,7 @@
       if (best === at) return;
       at = best;
       const e = best.e;
+      const era = eras.find((d) => d.start === decadeOf(e));
       cross.removeAttribute("hidden");
       ring.removeAttribute("hidden");
       cross.setAttribute("x1", best.x);
@@ -1017,6 +1514,7 @@
         h("span", {}, `Best edition: ${e.best.label} [${e.best.format}]`),
         h("span", {}, e.editions === 1 ? "Only edition compared"
           : `${e.editions} editions compared` + (e.lowest < e.best.dynamics - 0.05 ? ` · the least dynamic has ${num(e.lowest)} dB` : "")),
+        era && era.median !== null ? h("span", {}, `Median of the ${era.label}: ${num(era.median)} dB`) : null,
         e.query && e.query.title ? h("span", { class: "hint" }, "Click to open the comparison") : null);
       tip.hidden = false;
       const box = svg.getBoundingClientRect(), card = tip.parentNode.getBoundingClientRect(), t = tip.getBoundingClientRect();
@@ -1028,7 +1526,9 @@
     svg.addEventListener("click", () => { if (at) openFromTimeline(at.e); });
 
     return h("div", { class: "chartcard" },
-      focus ? h("div", { class: "legend" }, h("span", {}, h("i", { class: "k1" }), focus), h("span", {}, h("i", { class: "k2" }), "Other albums")) : null,
+      focus || marks.length ? h("div", { class: "legend" },
+        focus ? [h("span", {}, h("i", { class: "k1" }), focus), h("span", {}, h("i", { class: "k2" }), "Other albums")] : null,
+        marks.length ? h("span", {}, h("i", { class: "k3" }), "Median of all albums per decade") : null) : null,
       svg, tip);
   }
 
@@ -1042,7 +1542,7 @@
         h("div", { class: "name" }, h("div", { class: "line" }, h("b", { title: e.album }, e.album)), h("div", { class: "sub" }, e.artist)),
         edCell(e.best), dynCell(e.best), h("span", { class: "num" }, e.editions),
         e.query && e.query.title
-          ? h("button", { class: "ghost sm", type: "button", onclick: () => openFromTimeline(e) }, "Compare") : h("span"))));
+          ? h("button", { class: "ghost sm", type: "button", "data-tip": LIB_TIP.compare, onclick: () => openFromTimeline(e) }, "Compare") : h("span"))));
   }
 
   function drawTimeline(top) {
@@ -1074,12 +1574,9 @@
     nodes.push(tl.view === "table" ? timelineTable(shown) : timelineChart(all, tl.artist));
 
     // one tile per decade, from the first to the last decade with an album
-    const decade = (e) => Math.floor(e.year / 10) * 10;
-    const eras = [];
-    for (let d = Math.min(...all.map(decade)); d <= Math.max(...all.map(decade)); d += 10) eras.push([`${d}s`, (e) => decade(e) === d]);
-    nodes.push(h("div", { class: "tiles eras" }, eras.map(([label, test]) => {
-      const v = all.filter(test).map((e) => e.best.dynamics);
-      const many = v.length >= 3;
+    nodes.push(h("div", { class: "tiles eras" }, decades(all).map((d) => {
+      const v = d.values, label = d.label;
+      const many = d.median !== null;
       return h("div", { class: "tile", "data-tip": "Median dynamics of the best edition of all albums from this decade - " +
         "half of them are above, half below. Shown from three albums on; with so few albums it is a rough value." },
         h("small", {}, label),
@@ -1092,7 +1589,9 @@
         `The value is the dynamics of the best edition available on ${svc()} today - not of the mastering of that year. ` +
         "An old album that only exists as a loud remaster stands at its original year with the remaster's value, " +
         "so the chart shows the loudness war more mildly than it was."),
-      h("p", {}, "The albums are your selection, not a sample of what was released.")));
+      h("p", {}, "The dashed line is the trend: it connects the medians of the decades - the values in the tiles - each placed at the middle " +
+        `of its decade. A decade with fewer than ${DECADE_MIN} albums interrupts it. ` +
+        "The albums are your selection, not a sample of what was released.")));
     state.screen = "timeline";
     main.replaceChildren(...nodes);
     window.scrollTo(0, top ? 0 : y);
@@ -1255,6 +1754,7 @@
       try {
         state.status = await api("/api/service", { service: s.name });
         state.groups = null; state.query = ""; lib.data = null; tl.data = null; lib.sel.clear();
+        pl.data = null; pl.open = null; pl.detail = null; pl.filter = null; pl.found = null;
         input.value = "";
         paintStatus();
         showSettings();
